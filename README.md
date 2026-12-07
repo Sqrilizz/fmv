@@ -107,10 +107,10 @@ Measured with `bench/bench.sh` (`hyperfine`, warm cache, 5 runs):
 
 | Scenario | `mv` | `fmv` | Result |
 |:---|---:|---:|:---|
-| same-fs rename, 5000 files | 90.8 ms | 88.7 ms | 1.02x faster |
-| cross-fs, 1000 x 4 KiB (tmpfs to btrfs) | 27.3 ms | 17.0 ms | 1.60x faster |
-| cross-fs, one 256 MiB file | 71.0 ms | 56.9 ms | 1.25x faster |
-| cross-fs tree, 100 dirs x 20 files | 46.6 ms | 23.6 ms | 1.97x faster |
+| same-fs rename, 5000 files | 106.6 ms | 99.7 ms | 1.07x faster |
+| cross-fs, 1000 x 4 KiB (tmpfs to btrfs) | 29.0 ms | 19.5 ms | 1.49x faster |
+| cross-fs, one 256 MiB file | 91.1 ms | 83.0 ms | 1.10x faster |
+| cross-fs tree, 100 dirs x 20 files | 48.3 ms | 26.4 ms | 1.83x faster |
 
 Environment: 12-core Linux 7.3.6, source on tmpfs, destination on btrfs/NVMe.
 Absolute numbers depend on the filesystem and page cache; reproduce them with:
