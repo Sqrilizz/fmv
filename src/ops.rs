@@ -30,6 +30,7 @@ struct FileJob {
     source: PathBuf,
     destination: PathBuf,
     symlink: bool,
+    hardlink_to: Option<PathBuf>,
     top: usize,
 }
 
@@ -44,6 +45,7 @@ struct Plan {
     dirs: Vec<DirJob>,
     files: Vec<FileJob>,
     destinations: HashMap<PathBuf, DestKind>,
+    hardlinks: HashMap<(u64, u64), PathBuf>,
     failed_tops: HashSet<usize>,
     errors: Vec<String>,
 }
@@ -529,13 +531,22 @@ fn move_across_filesystems(
         failed[top] = true;
     }
 
-    let chunk_threads = if plan.files.len() == 1 {
-        options.threads
-    } else {
-        1
-    };
+    let total_files = plan.files.len();
+    let chunk_threads = if total_files == 1 { options.threads } else { 1 };
 
-    let groups = group_by_destination(plan.files);
+    let mut regular = Vec::new();
+    let mut hardlinks = Vec::new();
+    for job in plan.files {
+        // Under --no-clobber the first destination may be a pre-existing file,
+        // so linking siblings to it could bind them to the wrong content.
+        if job.hardlink_to.is_some() && !options.no_clobber {
+            hardlinks.push(job);
+        } else {
+            regular.push(job);
+        }
+    }
+
+    let groups = group_by_destination(regular);
     let results = parallel_collect(&groups, options.threads, |group| {
         group
             .iter()
@@ -549,6 +560,13 @@ fn move_across_filesystems(
                 failed[top] = true;
                 errors.push(error);
             }
+        }
+    }
+
+    for job in &hardlinks {
+        if let Err((top, error)) = hardlink_file_job(job) {
+            failed[top] = true;
+            errors.push(error);
         }
     }
 
@@ -649,16 +667,41 @@ fn copy_file_job(
     }
 }
 
+fn hardlink_file_job(job: &FileJob) -> Result<usize, (usize, String)> {
+    let Some(first) = &job.hardlink_to else {
+        return Err((job.top, "missing hard-link target".to_string()));
+    };
+
+    match fs::hard_link(first, &job.destination) {
+        Ok(()) => match fs::remove_file(&job.source) {
+            Ok(()) => Ok(job.top),
+            Err(error) => Err((
+                job.top,
+                format!("cannot remove '{}': {}", job.source.display(), error),
+            )),
+        },
+        Err(error) => Err((
+            job.top,
+            format!(
+                "cannot link '{}' to '{}': {}",
+                first.display(),
+                job.destination.display(),
+                error
+            ),
+        )),
+    }
+}
+
 impl Plan {
     fn entry(&mut self, source: &Path, destination: &Path, top: usize) -> Result<(), String> {
         let meta = fs::symlink_metadata(source)
             .map_err(|error| format!("cannot stat '{}': {}", source.display(), error))?;
 
         if meta.is_symlink() {
-            return self.file(source, destination, top, true);
+            return self.file(source, destination, top, true, None);
         }
         if meta.is_file() {
-            return self.file(source, destination, top, false);
+            return self.file(source, destination, top, false, Some(&meta));
         }
         if !meta.is_dir() {
             return Err(format!(
@@ -681,6 +724,7 @@ impl Plan {
         destination: &Path,
         top: usize,
         symlink: bool,
+        meta: Option<&Metadata>,
     ) -> Result<(), String> {
         if self.destinations.get(destination) == Some(&DestKind::Dir) {
             return Err(format!(
@@ -691,10 +735,26 @@ impl Plan {
         }
         self.destinations
             .insert(destination.to_path_buf(), DestKind::File);
+
+        let hardlink_to = match meta {
+            Some(meta) if !symlink && meta.nlink() > 1 => {
+                let key = (meta.dev(), meta.ino());
+                match self.hardlinks.get(&key) {
+                    Some(first) => Some(first.clone()),
+                    None => {
+                        self.hardlinks.insert(key, destination.to_path_buf());
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
         self.files.push(FileJob {
             source: source.to_path_buf(),
             destination: destination.to_path_buf(),
             symlink,
+            hardlink_to,
             top,
         });
         Ok(())
@@ -791,11 +851,27 @@ impl Plan {
                     self.fail(top, error);
                 }
             } else if file_type.is_file() {
-                if let Err(error) = self.file(&child_source, &child_destination, top, false) {
+                let child_meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        self.fail(
+                            top,
+                            format!("cannot stat '{}': {}", child_source.display(), error),
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = self.file(
+                    &child_source,
+                    &child_destination,
+                    top,
+                    false,
+                    Some(&child_meta),
+                ) {
                     self.fail(top, error);
                 }
             } else if file_type.is_symlink() {
-                if let Err(error) = self.file(&child_source, &child_destination, top, true) {
+                if let Err(error) = self.file(&child_source, &child_destination, top, true, None) {
                     self.fail(top, error);
                 }
             } else {

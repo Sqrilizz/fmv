@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Hard links inside a cross-filesystem moved tree are recreated with `link(2)`
+  instead of being copied as independent files.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

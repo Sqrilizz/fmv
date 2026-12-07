@@ -570,6 +570,37 @@ fn copies_into_read_only_directory_across_devices() {
 }
 
 #[test]
+fn preserves_hardlinks_inside_tree_across_devices() {
+    let dir = TestDir::new("cross_hardlinks");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("links_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+    let tree = dir.dir("tree");
+    let first = dir.file("tree/a.bin", b"payload");
+    fs::hard_link(&first, tree.join("b.bin")).unwrap();
+
+    let output = run(
+        &[tree.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let first_meta = fs::metadata(target.join("a.bin")).unwrap();
+    let second_meta = fs::metadata(target.join("b.bin")).unwrap();
+    assert_eq!(first_meta.ino(), second_meta.ino());
+    assert_eq!(first_meta.nlink(), 2);
+    assert_eq!(fs::read(target.join("a.bin")).unwrap(), b"payload");
+    assert!(!tree.exists());
+
+    fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
 fn refuses_to_merge_non_empty_directories_across_devices() {
     let dir = TestDir::new("cross_merge");
     let target_root = cross_device_target();

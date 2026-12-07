@@ -29,6 +29,10 @@ tree moves, with parity on same-filesystem renames.
 - Mode, owner (when running as root), and timestamps are preserved. Symlinks
   are recreated as symlinks. Directories are created with their source mode and
   receive attributes after their contents are copied.
+- Hard links inside a moved tree are recreated with `link(2)` after the first
+  file is copied, instead of duplicating the data. Under `-n`, hard-linked
+  siblings are copied independently because the first destination may already
+  exist.
 - Sparse files keep their holes: the `pread`/`pwrite` fallback walks `SEEK_DATA`
   and `SEEK_HOLE` instead of materializing zero blocks.
 
@@ -156,13 +160,13 @@ before blaming the mover; when `Critical Warning` is `0x02`, both `mv` and
 
 Implemented: move/rename of files, directories, and symlinks; multiple sources;
 `-t`, `-T`, `-n`, `-v`, `-j`; `--json`, `--dry-run`; cross-device recursion;
-mode and timestamp preservation. Duplicate source names that target the same
-destination are applied in command-line order, so the last source wins as with
-`mv`.
+mode and timestamp preservation; hard links inside a moved tree. Duplicate
+source names that target the same destination are applied in command-line
+order, so the last source wins as with `mv`.
 
 Not implemented yet: `-i`/`--interactive`, `-b`/`--backup`, `-u`/`--update`,
-`--preserve`, extended attributes, ACLs, SELinux contexts, and preserving hard
-links inside a moved directory tree. Copies to a new destination are written
+`--preserve`, extended attributes, ACLs, and SELinux contexts. Copies to a new
+destination are written
 directly (like `mv`), so an interrupted copy can leave a partial file;
 overwrites of an existing destination go through a temporary file and an atomic
 rename, so an interrupted overwrite leaves the old destination untouched.
