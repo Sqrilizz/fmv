@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows
 - GitHub Actions CI with formatting, clippy, tests, a release build, and an
   MSRV check. CI mounts a tmpfs so the cross-device tests always run.
 - Cross-device tests can be made mandatory with `FMV_REQUIRE_CROSS_DEVICE=1`.
+- `bench/bench-large.sh` for sustained 10 GiB+ file and tree moves, with
+  per-run throughput, variance, and checksum verification.
 
 ### Fixed
 

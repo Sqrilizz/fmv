@@ -78,6 +78,42 @@ cargo build --release
 FMV=$PWD/target/release/fmv ./bench/bench.sh
 ```
 
+### Large-file stability
+
+`bench/bench.sh` tops out at 256 MiB. For sustained throughput use
+`bench/bench-large.sh`, which needs two real filesystems. For example, with
+`/home` on btrfs/NVMe0 and `/mnt/data` on ext4/NVMe1:
+
+```bash
+sudo mkdir -p /mnt/data/fmv-large
+sudo chown "$USER" /mnt/data/fmv-large
+
+cargo build --release
+FMV=$PWD/target/release/fmv SIZE_GB=10 RUNS=3 ./bench/bench-large.sh
+```
+
+The script alternates `mv` and `fmv` in both directions, so each tool performs
+the same number of moves. It prints MiB/s for every run and min/mean/max/stdev
+per tool, and verifies the payload checksum at the end. Useful switches:
+
+- `MODE=tree TREE_FILES=1024` — move a ~10 GiB tree instead of one file.
+- `TOOLS=mv` or `TOOLS=fmv` — run only one tool, useful for isolating a slowdown.
+- `DROP_CACHES=1` — drop the page cache before each run (needs sudo).
+- `SYNC_AFTER=1` — include writeback in the measured time (durable throughput).
+- `PAUSE=60` — sleep between moves, for example to let an SSD cool down.
+- `TEMP_DEV=/dev/nvme1` — log the drive temperature before and after each move.
+- `RESULTS_FILE=/tmp/fmv-large-results.csv` — save the raw per-run numbers.
+- `KEEP=1` — keep the generated payload instead of deleting it.
+
+Use dedicated empty directories: the script deletes `payload.bin` and `tree`
+inside `SRC_DIR`/`DST_DIR`. Note that `/home` here is btrfs with
+`compress=zstd:1`, so source reads may be compressed; the destination is ext4.
+
+On laptops and consumer NVMe drives, a 10 GiB sustained test can hit the
+drive's thermal limit. Check `sudo smartctl -A /dev/nvmeX | grep -i temperature`
+before blaming the mover; when `Critical Warning` is `0x02`, both `mv` and
+`fmv` will slow down.
+
 ## Compatibility
 
 Implemented: move/rename of files, directories, and symlinks; multiple sources;
