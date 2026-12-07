@@ -7,6 +7,8 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde_json::json;
+
 use crate::cli::Options;
 use crate::copy::{self, CopyOutcome};
 use crate::fsops::{self, RenameOutcome};
@@ -46,21 +48,51 @@ struct Plan {
     errors: Vec<String>,
 }
 
-pub fn run(options: &Options) -> ExitCode {
-    let errors = execute(options);
-    if errors.is_empty() {
-        return ExitCode::SUCCESS;
-    }
-    for error in &errors {
-        eprintln!("fmv: {error}");
-    }
-    ExitCode::FAILURE
+#[derive(Default)]
+struct Stats {
+    moved: usize,
+    skipped: usize,
 }
 
-fn execute(options: &Options) -> Vec<String> {
+pub fn run(options: &Options) -> ExitCode {
+    let (errors, stats) = execute(options);
+
+    if options.json {
+        for error in &errors {
+            println!("{}", json!({ "event": "error", "message": error }));
+        }
+        println!(
+            "{}",
+            json!({
+                "event": "summary",
+                "moved": stats.moved,
+                "skipped": stats.skipped,
+                "failed": errors.len(),
+                "dry_run": options.dry_run,
+            })
+        );
+    } else {
+        for error in &errors {
+            eprintln!("fmv: {error}");
+        }
+    }
+
+    if errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn execute(options: &Options) -> (Vec<String>, Stats) {
+    if options.dry_run {
+        return execute_dry_run(options);
+    }
+
     let (items, mut errors) = resolve_items(options);
+    let mut stats = Stats::default();
     if items.is_empty() {
-        return errors;
+        return (errors, stats);
     }
 
     let mut attempts: Vec<(usize, io::Result<RenameOutcome>)> = Vec::with_capacity(items.len());
@@ -69,7 +101,9 @@ fn execute(options: &Options) -> Vec<String> {
             Ok(true) => attempts.push((index, Ok(RenameOutcome::Renamed))),
             Ok(false) => {
                 if is_same_file(item) {
-                    if !options.no_clobber {
+                    if options.no_clobber {
+                        report_skipped(options, item, &mut stats, false);
+                    } else {
                         errors.push(format!(
                             "'{}' and '{}' are the same file",
                             item.source.display(),
@@ -96,11 +130,11 @@ fn execute(options: &Options) -> Vec<String> {
         let item = &items[index];
         match attempt {
             Ok(RenameOutcome::Renamed) => {
-                if options.verbose {
-                    report_renamed(item);
-                }
+                report_moved(options, item, &mut stats, "rename", false);
             }
-            Ok(RenameOutcome::Skipped) => {}
+            Ok(RenameOutcome::Skipped) => {
+                report_skipped(options, item, &mut stats, false);
+            }
             Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
                 cross_items.push(index);
             }
@@ -109,10 +143,113 @@ fn execute(options: &Options) -> Vec<String> {
     }
 
     if !cross_items.is_empty() {
-        errors.extend(move_across_filesystems(&items, &cross_items, options));
+        errors.extend(move_across_filesystems(
+            &items,
+            &cross_items,
+            options,
+            &mut stats,
+        ));
     }
 
-    errors
+    (errors, stats)
+}
+
+fn execute_dry_run(options: &Options) -> (Vec<String>, Stats) {
+    let (items, mut errors) = resolve_items(options);
+    let mut stats = Stats::default();
+
+    for item in &items {
+        let source_meta = match fs::symlink_metadata(&item.source) {
+            Ok(meta) => meta,
+            Err(error) => {
+                errors.push(format!(
+                    "cannot stat '{}': {}",
+                    item.source.display(),
+                    error
+                ));
+                continue;
+            }
+        };
+
+        match validate_item(item, options, true) {
+            Ok(true) => {
+                let mode = match destination_device(&item.destination) {
+                    Some(device) if device == source_meta.dev() => "rename",
+                    _ => "copy",
+                };
+                report_moved(options, item, &mut stats, mode, true);
+            }
+            Ok(false) => report_skipped(options, item, &mut stats, true),
+            Err(error) => errors.push(error),
+        }
+    }
+
+    (errors, stats)
+}
+
+fn destination_device(destination: &Path) -> Option<u64> {
+    if let Ok(meta) = fs::symlink_metadata(destination) {
+        return Some(meta.dev());
+    }
+    let parent = destination.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::metadata(parent).ok().map(|meta| meta.dev())
+}
+
+fn report_moved(options: &Options, item: &MoveItem, stats: &mut Stats, mode: &str, dry_run: bool) {
+    stats.moved += 1;
+    let event = if dry_run { "would_move" } else { "moved" };
+
+    if options.json {
+        println!(
+            "{}",
+            json!({
+                "event": event,
+                "source": item.source.to_string_lossy(),
+                "destination": item.destination.to_string_lossy(),
+                "mode": mode,
+            })
+        );
+    } else if dry_run {
+        println!(
+            "would move '{}' -> '{}'",
+            item.source.display(),
+            item.destination.display()
+        );
+    } else if options.verbose {
+        println!(
+            "renamed '{}' -> '{}'",
+            item.source.display(),
+            item.destination.display()
+        );
+    }
+}
+
+fn report_skipped(options: &Options, item: &MoveItem, stats: &mut Stats, dry_run: bool) {
+    stats.skipped += 1;
+    let event = if dry_run { "would_skip" } else { "skipped" };
+
+    if options.json {
+        println!(
+            "{}",
+            json!({
+                "event": event,
+                "source": item.source.to_string_lossy(),
+                "destination": item.destination.to_string_lossy(),
+                "reason": "exists",
+            })
+        );
+    } else if dry_run {
+        println!(
+            "would skip '{}' -> '{}'",
+            item.source.display(),
+            item.destination.display()
+        );
+    }
 }
 
 fn is_same_file(item: &MoveItem) -> bool {
@@ -207,7 +344,7 @@ fn resolve_items(options: &Options) -> (Vec<MoveItem>, Vec<String>) {
     (items, errors)
 }
 
-fn validate_item(item: &MoveItem, options: &Options) -> Result<bool, String> {
+fn validate_item(item: &MoveItem, options: &Options, dry_run: bool) -> Result<bool, String> {
     let source_meta = fs::symlink_metadata(&item.source)
         .map_err(|error| format!("cannot stat '{}': {}", item.source.display(), error))?;
 
@@ -254,13 +391,15 @@ fn validate_item(item: &MoveItem, options: &Options) -> Result<bool, String> {
                 ));
             }
             drop(entries);
-            fs::remove_dir(&item.destination).map_err(|error| {
-                format!(
-                    "cannot remove target '{}': {}",
-                    item.destination.display(),
-                    error
-                )
-            })?;
+            if !dry_run {
+                fs::remove_dir(&item.destination).map_err(|error| {
+                    format!(
+                        "cannot remove target '{}': {}",
+                        item.destination.display(),
+                        error
+                    )
+                })?;
+            }
         }
     } else if let Some(parent) = item.destination.parent()
         && !parent.as_os_str().is_empty()
@@ -315,14 +454,6 @@ fn destination_inside_source(source_meta: &Metadata, destination: &Path) -> bool
     }
 }
 
-fn report_renamed(item: &MoveItem) {
-    println!(
-        "renamed '{}' -> '{}'",
-        item.source.display(),
-        item.destination.display()
-    );
-}
-
 fn describe_rename_error(item: &MoveItem, error: &io::Error) -> String {
     match error.raw_os_error() {
         Some(libc::EISDIR) => format!(
@@ -364,6 +495,7 @@ fn move_across_filesystems(
     items: &[MoveItem],
     cross_items: &[usize],
     options: &Options,
+    stats: &mut Stats,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     let mut plan = Plan::default();
@@ -372,9 +504,9 @@ fn move_across_filesystems(
 
     for (top, &index) in cross_items.iter().enumerate() {
         let item = &items[index];
-        match validate_item(item, options) {
+        match validate_item(item, options, false) {
             Ok(true) => ready[top] = true,
-            Ok(false) => {}
+            Ok(false) => report_skipped(options, item, stats, false),
             Err(error) => {
                 failed[top] = true;
                 errors.push(error);
@@ -455,8 +587,8 @@ fn move_across_filesystems(
     errors.extend(plan.errors);
 
     for (top, &index) in cross_items.iter().enumerate() {
-        if !failed[top] && options.verbose {
-            report_renamed(&items[index]);
+        if !failed[top] {
+            report_moved(options, &items[index], stats, "copy", false);
         }
     }
 
@@ -722,6 +854,8 @@ mod tests {
         Options {
             no_clobber: false,
             verbose: false,
+            json: false,
+            dry_run: false,
             no_target_dir: false,
             target_dir: None,
             threads: 4,
@@ -765,7 +899,7 @@ mod tests {
             source: source.clone(),
             destination: source.join("nested"),
         };
-        let error = validate_item(&item, &options).unwrap_err();
+        let error = validate_item(&item, &options, false).unwrap_err();
         assert!(error.contains("subdirectory of itself"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -793,7 +927,7 @@ mod tests {
 
         let mut options = options(vec![source.clone()], Some(destination.clone()));
         options.no_clobber = true;
-        assert!(execute(&options).is_empty());
+        assert!(execute(&options).0.is_empty());
         assert_eq!(fs::read(&source).unwrap(), b"source");
         assert_eq!(fs::read(&destination).unwrap(), b"dest");
         fs::remove_dir_all(dir).unwrap();
@@ -808,7 +942,7 @@ mod tests {
         fs::hard_link(&source, &destination).unwrap();
 
         let options = options(vec![source.clone()], Some(destination.clone()));
-        let errors = execute(&options);
+        let (errors, _) = execute(&options);
         assert!(
             errors.iter().any(|error| error.contains("same file")),
             "expected same-file error, got {errors:?}"
@@ -828,7 +962,7 @@ mod tests {
 
         let mut options = options(vec![source.clone()], Some(destination.clone()));
         options.no_clobber = true;
-        assert!(execute(&options).is_empty());
+        assert!(execute(&options).0.is_empty());
         assert!(source.exists());
         assert!(destination.exists());
         fs::remove_dir_all(dir).unwrap();
@@ -848,7 +982,7 @@ mod tests {
             vec![first.clone(), second.clone()],
             Some(destination.clone()),
         );
-        assert!(execute(&options).is_empty());
+        assert!(execute(&options).0.is_empty());
         assert!(destination.join("a").is_file());
         assert!(destination.join("b").is_file());
         assert!(!first.exists());

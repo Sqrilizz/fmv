@@ -4,8 +4,8 @@
 
 Fast, multi-threaded replacement for `mv` on Linux.
 
-Benchmarked against GNU coreutils 9.12: up to 2.1x faster on cross-filesystem
-moves, with parity on same-filesystem renames.
+Benchmarked against GNU coreutils 9.12: about 2x faster on cross-filesystem
+tree moves, with parity on same-filesystem renames.
 
 ## How it works
 
@@ -32,6 +32,25 @@ moves, with parity on same-filesystem renames.
 - Sparse files keep their holes: the `pread`/`pwrite` fallback walks `SEEK_DATA`
   and `SEEK_HOLE` instead of materializing zero blocks.
 
+## Installation
+
+From source:
+
+```bash
+cargo install --path .
+```
+
+Prebuilt static and dynamically linked x86_64 Linux binaries are attached to
+GitHub Releases:
+
+```bash
+curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.2.0-x86_64-linux-musl.tar.gz
+tar -xzf fmv-v0.2.0-x86_64-linux-musl.tar.gz
+install -m 755 fmv-v0.2.0-x86_64-linux-musl/fmv ~/.local/bin/
+```
+
+Arch Linux packaging lives in [`packaging/aur`](packaging/aur).
+
 ## Usage
 
 ```
@@ -43,6 +62,8 @@ fmv [OPTION]... -t DIRECTORY SOURCE...
 -f, --force                 do not prompt before overwriting (default)
 -n, --no-clobber            do not overwrite an existing file
 -v, --verbose               explain what is being done
+    --json                  emit machine-readable JSON events
+    --dry-run               show what would happen without changing anything
 -t, --target-directory=DIR  move all SOURCE arguments into DIR
 -T, --no-target-directory   treat DEST as a normal file
 -j, --threads=N             worker threads (default: available CPUs, max 8)
@@ -58,6 +79,23 @@ fmv -j8 photo-*.jpg /mnt/archive/
 fmv -nv old/ /backup/
 fmv -t /tmp/objects build/*.o
 ```
+
+### JSON events and dry runs
+
+`--json` writes one JSON object per line to stdout and never mixes in human
+text. `--dry-run` validates the operands and reports the planned action without
+touching the filesystem:
+
+```bash
+fmv --dry-run --json -n old/ /backup/
+{"event":"would_skip","source":"old","destination":"/backup/old","reason":"exists"}
+{"event":"summary","moved":0,"skipped":1,"failed":0,"dry_run":true}
+```
+
+Event types are `moved` / `would_move`, `skipped` / `would_skip`, `error`, and
+`summary`. Move events include `source`, `destination`, and `mode` (`rename` or
+`copy`). Dry-run reports one event per operand; it does not recurse into
+directories.
 
 ## Benchmarks
 
@@ -117,9 +155,10 @@ before blaming the mover; when `Critical Warning` is `0x02`, both `mv` and
 ## Compatibility
 
 Implemented: move/rename of files, directories, and symlinks; multiple sources;
-`-t`, `-T`, `-n`, `-v`, `-j`; cross-device recursion; mode and timestamp
-preservation. Duplicate source names that target the same destination are
-applied in command-line order, so the last source wins as with `mv`.
+`-t`, `-T`, `-n`, `-v`, `-j`; `--json`, `--dry-run`; cross-device recursion;
+mode and timestamp preservation. Duplicate source names that target the same
+destination are applied in command-line order, so the last source wins as with
+`mv`.
 
 Not implemented yet: `-i`/`--interactive`, `-b`/`--backup`, `-u`/`--update`,
 `--preserve`, extended attributes, ACLs, SELinux contexts, and preserving hard

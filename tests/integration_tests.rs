@@ -49,6 +49,13 @@ fn run(args: &[&str], cwd: &Path) -> Output {
         .expect("failed to execute fmv")
 }
 
+fn json_events(output: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("stdout line is not JSON"))
+        .collect()
+}
+
 fn cross_device_target() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -95,6 +102,71 @@ fn moves_sources_into_directory() {
 }
 
 #[test]
+fn json_reports_move_and_summary() {
+    let dir = TestDir::new("json_move");
+    dir.file("a.txt", b"a");
+
+    let output = run(&["--json", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+
+    assert_eq!(events[0]["event"], "moved");
+    assert_eq!(events[0]["source"], "a.txt");
+    assert_eq!(events[0]["destination"], "b.txt");
+    assert_eq!(events[0]["mode"], "rename");
+    assert_eq!(events.last().unwrap()["event"], "summary");
+    assert_eq!(events.last().unwrap()["moved"], 1);
+    assert_eq!(events.last().unwrap()["failed"], 0);
+}
+
+#[test]
+fn json_reports_skipped_destination() {
+    let dir = TestDir::new("json_skip");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run(&["--json", "-n", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events.last().unwrap()["skipped"], 1);
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+}
+
+#[test]
+fn dry_run_reports_without_changing_files() {
+    let dir = TestDir::new("dry_run");
+    dir.file("a.txt", b"a");
+
+    let output = run(&["--json", "--dry-run", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+
+    assert_eq!(events[0]["event"], "would_move");
+    assert_eq!(events[0]["mode"], "rename");
+    assert_eq!(events.last().unwrap()["dry_run"], true);
+    assert!(dir.path.join("a.txt").exists());
+    assert!(!dir.path.join("b.txt").exists());
+}
+
+#[test]
+fn dry_run_respects_no_clobber() {
+    let dir = TestDir::new("dry_run_noclobber");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run(&["--json", "--dry-run", "-n", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+
+    assert_eq!(events[0]["event"], "would_skip");
+    assert_eq!(events.last().unwrap()["skipped"], 1);
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+}
+
+#[test]
 fn no_clobber_keeps_existing_destination() {
     let dir = TestDir::new("no_clobber");
     dir.file("a.txt", b"source");
@@ -138,6 +210,64 @@ fn rejects_moving_directory_into_itself() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("subdirectory of itself"));
+}
+
+#[test]
+fn dry_run_reports_copy_across_devices() {
+    let dir = TestDir::new("cross_dry_run");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("dry_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+    let source = dir.file("source.bin", b"payload");
+
+    let output = run(
+        &[
+            "--json",
+            "--dry-run",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events[0]["event"], "would_move");
+    assert_eq!(events[0]["mode"], "copy");
+    assert!(source.exists());
+    assert!(!target.exists());
+}
+
+#[test]
+fn json_reports_copy_across_devices() {
+    let dir = TestDir::new("cross_json");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("json_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+    let source = dir.file("source.bin", b"payload");
+
+    let output = run(
+        &["--json", source.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events[0]["event"], "moved");
+    assert_eq!(events[0]["mode"], "copy");
+    assert_eq!(events.last().unwrap()["moved"], 1);
+    assert_eq!(fs::read(&target).unwrap(), b"payload");
+    assert!(!source.exists());
+
+    fs::remove_file(target).unwrap();
 }
 
 #[test]

@@ -6,10 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
+- `--json` for machine-readable per-operation events and a final summary.
+- `--dry-run` for validating operands and reporting planned actions without
+  modifying the filesystem.
 - GitHub Actions CI with formatting, clippy, tests, a release build, and an
   MSRV check. CI mounts a tmpfs so the cross-device tests always run.
+- GitHub Actions release workflow for x86_64 gnu/musl tarballs with checksums.
+- Arch Linux packaging under `packaging/aur`.
 - Cross-device tests can be made mandatory with `FMV_REQUIRE_CROSS_DEVICE=1`.
 - `bench/bench-large.sh` for sustained 10 GiB+ file and tree moves, with
   per-run throughput, variance, and checksum verification.

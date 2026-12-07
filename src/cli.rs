@@ -7,6 +7,8 @@ pub const DEFAULT_MAX_THREADS: usize = 8;
 pub struct Options {
     pub no_clobber: bool,
     pub verbose: bool,
+    pub json: bool,
+    pub dry_run: bool,
     pub no_target_dir: bool,
     pub target_dir: Option<PathBuf>,
     pub threads: usize,
@@ -71,6 +73,14 @@ fn parse_long(
         }
         "verbose" => {
             state.verbose = true;
+            Ok(None)
+        }
+        "json" => {
+            state.json = true;
+            Ok(None)
+        }
+        "dry-run" => {
+            state.dry_run = true;
             Ok(None)
         }
         "no-target-directory" => {
@@ -141,6 +151,8 @@ fn parse_short(
 struct ParseState {
     no_clobber: bool,
     verbose: bool,
+    json: bool,
+    dry_run: bool,
     no_target_dir: bool,
     target_dir: Option<PathBuf>,
     threads: Option<usize>,
@@ -151,6 +163,8 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
     let mut state = ParseState {
         no_clobber: false,
         verbose: false,
+        json: false,
+        dry_run: false,
         no_target_dir: false,
         target_dir: None,
         threads: None,
@@ -211,6 +225,8 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
     Ok(Invocation::Run(Options {
         no_clobber: state.no_clobber,
         verbose: state.verbose,
+        json: state.json,
+        dry_run: state.dry_run,
         no_target_dir: state.no_target_dir,
         target_dir: state.target_dir,
         threads: state.threads.unwrap_or_else(default_threads),
@@ -228,6 +244,8 @@ Move or rename files and directories.
   -f, --force                 do not prompt before overwriting (default)
   -n, --no-clobber            do not overwrite an existing file
   -v, --verbose               explain what is being done
+      --json                  emit machine-readable JSON events
+      --dry-run               show what would happen without changing anything
   -t, --target-directory=DIR  move all SOURCE arguments into DIR
   -T, --no-target-directory   treat DEST as a normal file
   -j, --threads=N             worker threads (default: available CPUs, max 8)
@@ -316,6 +334,16 @@ mod tests {
     fn accepts_help_and_version() {
         assert!(matches!(parse_args(&["--help"]).unwrap(), Invocation::Help));
         assert!(matches!(parse_args(&["-V"]).unwrap(), Invocation::Version));
+    }
+
+    #[test]
+    fn parses_json_and_dry_run() {
+        let Invocation::Run(options) = parse_args(&["--json", "--dry-run", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert!(options.json);
+        assert!(options.dry_run);
     }
 
     #[test]
