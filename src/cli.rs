@@ -184,6 +184,12 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
         operands.push(PathBuf::from(argument));
     }
 
+    if state.target_dir.is_some() && state.no_target_dir {
+        return Err(
+            "cannot combine --target-directory (-t) and --no-target-directory (-T)".to_string(),
+        );
+    }
+
     if operands.is_empty() {
         return Err("missing file operand".to_string());
     }
@@ -310,6 +316,15 @@ mod tests {
     fn accepts_help_and_version() {
         assert!(matches!(parse_args(&["--help"]).unwrap(), Invocation::Help));
         assert!(matches!(parse_args(&["-V"]).unwrap(), Invocation::Version));
+    }
+
+    #[test]
+    fn rejects_target_directory_with_no_target_directory() {
+        let Err(error) = parse_args(&["-t", "dst", "-T", "a"]) else {
+            panic!("expected parse error");
+        };
+        assert!(error.contains("cannot combine"));
+        assert!(parse_args(&["-T", "-t", "dst", "a"]).is_err());
     }
 
     #[test]

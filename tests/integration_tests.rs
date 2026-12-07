@@ -56,12 +56,29 @@ fn cross_device_target() -> PathBuf {
 }
 
 fn cross_device_available(source: &Path, target: &Path) -> bool {
+    let required = std::env::var_os("FMV_REQUIRE_CROSS_DEVICE").is_some();
     let source_dev = fs::metadata(source).unwrap().dev();
     let target_dev = match fs::metadata(target) {
         Ok(meta) => meta.dev(),
-        Err(_) => return false,
+        Err(error) => {
+            assert!(
+                !required,
+                "cross-device target '{}' is unavailable: {error}",
+                target.display()
+            );
+            return false;
+        }
     };
-    source_dev != target_dev
+    if source_dev == target_dev {
+        assert!(
+            !required,
+            "cross-device tests need '{}' and '{}' on different filesystems",
+            source.display(),
+            target.display()
+        );
+        return false;
+    }
+    true
 }
 
 #[test]
@@ -315,6 +332,72 @@ fn refuses_duplicate_directory_destinations_across_devices() {
     assert_eq!(fs::read(destination.join("same/one.bin")).unwrap(), b"1");
     assert!(!first.exists());
     assert!(second.join("two.bin").exists());
+
+    fs::remove_dir_all(destination).unwrap();
+}
+
+#[test]
+fn file_then_directory_destination_conflict_across_devices() {
+    let dir = TestDir::new("cross_file_then_dir");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let destination = target_root.join(format!("type_file_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&destination);
+    fs::create_dir_all(&destination).unwrap();
+
+    let first = dir.file("first/same", b"file");
+    let second = dir.dir("second/same");
+    dir.file("second/same/child", b"child");
+
+    let output = run(
+        &[
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(!output.status.success());
+    assert_eq!(fs::read(destination.join("same")).unwrap(), b"file");
+    assert!(!first.exists());
+    assert!(second.join("child").exists());
+
+    fs::remove_dir_all(destination).unwrap();
+}
+
+#[test]
+fn directory_then_file_destination_conflict_across_devices() {
+    let dir = TestDir::new("cross_dir_then_file");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let destination = target_root.join(format!("type_dir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&destination);
+    fs::create_dir_all(&destination).unwrap();
+
+    let first = dir.dir("first/same");
+    dir.file("first/same/child", b"child");
+    let second = dir.file("second/same", b"file");
+
+    let output = run(
+        &[
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(!output.status.success());
+    assert_eq!(fs::read(destination.join("same/child")).unwrap(), b"child");
+    assert!(!first.exists());
+    assert!(second.exists());
 
     fs::remove_dir_all(destination).unwrap();
 }

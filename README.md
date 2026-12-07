@@ -1,5 +1,7 @@
 # fmv
 
+[![CI](https://github.com/Sqrilizz/fmv/actions/workflows/ci.yml/badge.svg)](https://github.com/Sqrilizz/fmv/actions/workflows/ci.yml)
+
 Fast, multi-threaded replacement for `mv` on Linux.
 
 Benchmarked against GNU coreutils 9.12: up to 2.1x faster on cross-filesystem

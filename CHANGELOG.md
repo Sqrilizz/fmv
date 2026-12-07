@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Actions CI with formatting, clippy, tests, a release build, and an
+  MSRV check. CI mounts a tmpfs so the cross-device tests always run.
+- Cross-device tests can be made mandatory with `FMV_REQUIRE_CROSS_DEVICE=1`.
+
 ### Fixed
 
 - Overwriting an existing destination across filesystems now replaces symlinks
@@ -17,7 +23,9 @@ All notable changes to this project are documented here. The format follows
 - `-f` specified after `-n` now restores overwrite behavior.
 - Moving two names for the same inode now fails with "same file" instead of
   silently succeeding.
-- Duplicate directory destinations are rejected instead of being merged.
+- Duplicate directory destinations are rejected instead of being merged, and
+  file-versus-directory conflicts are reported in argument order.
+- `-t` combined with `-T` is rejected instead of silently ignoring `-T`.
 
 ### Changed
 

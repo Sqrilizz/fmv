@@ -31,11 +31,18 @@ struct FileJob {
     top: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestKind {
+    File,
+    Dir,
+}
+
 #[derive(Default)]
 struct Plan {
     dirs: Vec<DirJob>,
     files: Vec<FileJob>,
-    planned_dirs: HashSet<PathBuf>,
+    destinations: HashMap<PathBuf, DestKind>,
+    failed_tops: HashSet<usize>,
     errors: Vec<String>,
 }
 
@@ -386,6 +393,10 @@ fn move_across_filesystems(
         }
     }
 
+    for &top in &plan.failed_tops {
+        failed[top] = true;
+    }
+
     let chunk_threads = if plan.files.len() == 1 {
         options.threads
     } else {
@@ -512,22 +523,10 @@ impl Plan {
             .map_err(|error| format!("cannot stat '{}': {}", source.display(), error))?;
 
         if meta.is_symlink() {
-            self.files.push(FileJob {
-                source: source.to_path_buf(),
-                destination: destination.to_path_buf(),
-                symlink: true,
-                top,
-            });
-            return Ok(());
+            return self.file(source, destination, top, true);
         }
         if meta.is_file() {
-            self.files.push(FileJob {
-                source: source.to_path_buf(),
-                destination: destination.to_path_buf(),
-                symlink: false,
-                top,
-            });
-            return Ok(());
+            return self.file(source, destination, top, false);
         }
         if !meta.is_dir() {
             return Err(format!(
@@ -539,6 +538,36 @@ impl Plan {
         self.directory(source, destination, meta, top)
     }
 
+    fn fail(&mut self, top: usize, error: String) {
+        self.failed_tops.insert(top);
+        self.errors.push(error);
+    }
+
+    fn file(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        top: usize,
+        symlink: bool,
+    ) -> Result<(), String> {
+        if self.destinations.get(destination) == Some(&DestKind::Dir) {
+            return Err(format!(
+                "cannot overwrite directory '{}' with non-directory '{}'",
+                destination.display(),
+                source.display()
+            ));
+        }
+        self.destinations
+            .insert(destination.to_path_buf(), DestKind::File);
+        self.files.push(FileJob {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            symlink,
+            top,
+        });
+        Ok(())
+    }
+
     fn directory(
         &mut self,
         source: &Path,
@@ -546,18 +575,30 @@ impl Plan {
         meta: Metadata,
         top: usize,
     ) -> Result<(), String> {
-        if !self.planned_dirs.insert(destination.to_path_buf()) {
-            return Err(format!(
-                "cannot move '{}' to '{}': Directory not empty",
-                source.display(),
-                destination.display()
-            ));
+        match self.destinations.get(destination) {
+            Some(DestKind::Dir) => {
+                return Err(format!(
+                    "cannot move '{}' to '{}': Directory not empty",
+                    source.display(),
+                    destination.display()
+                ));
+            }
+            Some(DestKind::File) => {
+                return Err(format!(
+                    "cannot overwrite non-directory '{}' with directory '{}'",
+                    destination.display(),
+                    source.display()
+                ));
+            }
+            None => {}
         }
+        self.destinations
+            .insert(destination.to_path_buf(), DestKind::Dir);
 
         let created = match fsops::create_dir(destination, &meta) {
             Ok(created) => created,
             Err(error) => {
-                self.planned_dirs.remove(destination);
+                self.destinations.remove(destination);
                 return Err(format!(
                     "cannot create directory '{}': {}",
                     destination.display(),
@@ -581,22 +622,20 @@ impl Plan {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.errors.push(format!(
-                        "cannot read directory '{}': {}",
-                        source.display(),
-                        error
-                    ));
+                    self.fail(
+                        top,
+                        format!("cannot read directory '{}': {}", source.display(), error),
+                    );
                     continue;
                 }
             };
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) => {
-                    self.errors.push(format!(
-                        "cannot stat '{}': {}",
-                        entry.path().display(),
-                        error
-                    ));
+                    self.fail(
+                        top,
+                        format!("cannot stat '{}': {}", entry.path().display(), error),
+                    );
                     continue;
                 }
             };
@@ -607,38 +646,34 @@ impl Plan {
                 let child_meta = match entry.metadata() {
                     Ok(meta) => meta,
                     Err(error) => {
-                        self.errors.push(format!(
-                            "cannot stat '{}': {}",
-                            child_source.display(),
-                            error
-                        ));
+                        self.fail(
+                            top,
+                            format!("cannot stat '{}': {}", child_source.display(), error),
+                        );
                         continue;
                     }
                 };
                 if let Err(error) =
                     self.directory(&child_source, &child_destination, child_meta, top)
                 {
-                    self.errors.push(error);
+                    self.fail(top, error);
                 }
             } else if file_type.is_file() {
-                self.files.push(FileJob {
-                    source: child_source,
-                    destination: child_destination,
-                    symlink: false,
-                    top,
-                });
+                if let Err(error) = self.file(&child_source, &child_destination, top, false) {
+                    self.fail(top, error);
+                }
             } else if file_type.is_symlink() {
-                self.files.push(FileJob {
-                    source: child_source,
-                    destination: child_destination,
-                    symlink: true,
-                    top,
-                });
+                if let Err(error) = self.file(&child_source, &child_destination, top, true) {
+                    self.fail(top, error);
+                }
             } else {
-                self.errors.push(format!(
-                    "cannot move '{}': unsupported file type",
-                    child_source.display()
-                ));
+                self.fail(
+                    top,
+                    format!(
+                        "cannot move '{}': unsupported file type",
+                        child_source.display()
+                    ),
+                );
             }
         }
 

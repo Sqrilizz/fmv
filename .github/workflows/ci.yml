@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Mount a tmpfs for cross-device tests
+        run: |
+          mkdir -p target/fmv-cross-test
+          sudo mount -t tmpfs -o size=256m tmpfs target/fmv-cross-test
+
+      - name: Run tests
+        env:
+          FMV_REQUIRE_CROSS_DEVICE: "1"
+        run: cargo test
+
+      - name: Unmount the cross-device target
+        if: always()
+        run: sudo umount target/fmv-cross-test
+
+      - name: Build release binary
+        run: cargo build --release
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check with the minimum supported Rust version
+        run: cargo check --locked
