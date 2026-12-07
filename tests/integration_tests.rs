@@ -190,6 +190,173 @@ fn moves_directory_tree_across_devices() {
 }
 
 #[test]
+fn replaces_symlink_destination_across_devices() {
+    let dir = TestDir::new("cross_symlink_dest");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let id = std::process::id();
+    let destination = target_root.join(format!("link_{id}.bin"));
+    let victim = target_root.join(format!("link_{id}_victim.bin"));
+    let _ = fs::remove_file(&destination);
+    let _ = fs::remove_file(&victim);
+    fs::write(&victim, b"victim").unwrap();
+    symlink(victim.file_name().unwrap(), &destination).unwrap();
+
+    let source = dir.file("source.bin", b"payload");
+    let output = run(
+        &[source.to_str().unwrap(), destination.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(!fs::symlink_metadata(&destination).unwrap().is_symlink());
+    assert_eq!(fs::read(&destination).unwrap(), b"payload");
+    assert_eq!(fs::read(&victim).unwrap(), b"victim");
+
+    fs::remove_file(destination).unwrap();
+    fs::remove_file(victim).unwrap();
+}
+
+#[test]
+fn replaces_hardlink_destination_across_devices() {
+    let dir = TestDir::new("cross_hardlink_dest");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let id = std::process::id();
+    let destination = target_root.join(format!("hard_{id}.bin"));
+    let other = target_root.join(format!("hard_{id}_other.bin"));
+    let _ = fs::remove_file(&destination);
+    let _ = fs::remove_file(&other);
+    fs::write(&other, b"old").unwrap();
+    fs::hard_link(&other, &destination).unwrap();
+
+    let source = dir.file("source.bin", b"payload");
+    let output = run(
+        &[source.to_str().unwrap(), destination.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&destination).unwrap(), b"payload");
+    assert_eq!(fs::read(&other).unwrap(), b"old");
+    assert_ne!(
+        fs::metadata(&destination).unwrap().ino(),
+        fs::metadata(&other).unwrap().ino()
+    );
+
+    fs::remove_file(destination).unwrap();
+    fs::remove_file(other).unwrap();
+}
+
+#[test]
+fn last_source_wins_for_duplicate_basenames_across_devices() {
+    let dir = TestDir::new("cross_duplicate");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let destination = target_root.join(format!("dup_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&destination);
+    fs::create_dir_all(&destination).unwrap();
+
+    let first = dir.file("first/same.bin", b"first");
+    let second = dir.file("second/same.bin", b"second");
+    let output = run(
+        &[
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(destination.join("same.bin")).unwrap(), b"second");
+    assert!(!first.exists());
+    assert!(!second.exists());
+
+    fs::remove_dir_all(destination).unwrap();
+}
+
+#[test]
+fn refuses_duplicate_directory_destinations_across_devices() {
+    let dir = TestDir::new("cross_duplicate_dirs");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let destination = target_root.join(format!("dupdirs_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&destination);
+    fs::create_dir_all(&destination).unwrap();
+
+    let first = dir.dir("first/same");
+    let second = dir.dir("second/same");
+    dir.file("first/same/one.bin", b"1");
+    dir.file("second/same/two.bin", b"2");
+
+    let output = run(
+        &[
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(!output.status.success());
+    assert_eq!(fs::read(destination.join("same/one.bin")).unwrap(), b"1");
+    assert!(!first.exists());
+    assert!(second.join("two.bin").exists());
+
+    fs::remove_dir_all(destination).unwrap();
+}
+
+#[test]
+fn copies_into_read_only_directory_across_devices() {
+    let dir = TestDir::new("cross_read_only");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let source_tree = dir.dir("tree");
+    dir.file("tree/sub/file.bin", b"hi");
+    let source_sub = source_tree.join("sub");
+    fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let target = target_root.join(format!("readonly_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    let _output = run(
+        &[source_tree.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert_eq!(fs::read(target.join("sub/file.bin")).unwrap(), b"hi");
+    assert_eq!(
+        fs::metadata(target.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o555
+    );
+
+    fs::set_permissions(&source_sub, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(target.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(target).unwrap();
+    fs::remove_dir_all(source_tree).unwrap();
+}
+
+#[test]
 fn refuses_to_merge_non_empty_directories_across_devices() {
     let dir = TestDir::new("cross_merge");
     let target_root = cross_device_target();

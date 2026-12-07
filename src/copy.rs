@@ -313,6 +313,16 @@ fn finish_temp(temp: &Path, destination: &Path, no_clobber: bool) -> io::Result<
     }
 }
 
+fn copy_into(
+    source_file: &File,
+    destination_file: &File,
+    meta: &Metadata,
+    chunk_threads: usize,
+) -> io::Result<()> {
+    copy_contents(source_file, destination_file, meta, chunk_threads)
+        .and_then(|()| fsops::apply_fd_meta(destination_file, meta))
+}
+
 pub fn copy_file(
     source: &Path,
     destination: &Path,
@@ -328,31 +338,51 @@ pub fn copy_file(
         ));
     }
 
-    let mut open_options = OpenOptions::new();
-    open_options.write(true).mode(0o600);
-    if no_clobber {
-        open_options.create_new(true);
-    } else {
-        open_options.create(true).truncate(true);
-    }
+    let new_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination);
 
-    let destination_file = match open_options.open(destination) {
-        Ok(file) => file,
-        Err(error) if no_clobber && error.kind() == io::ErrorKind::AlreadyExists => {
-            return Ok(CopyOutcome::Skipped);
+    match new_file {
+        Ok(destination_file) => {
+            if let Err(error) = copy_into(&source_file, &destination_file, &meta, chunk_threads) {
+                drop(destination_file);
+                let _ = fs::remove_file(destination);
+                return Err(error);
+            }
+            return Ok(CopyOutcome::Copied);
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if no_clobber {
+                return Ok(CopyOutcome::Skipped);
+            }
         }
         Err(error) => return Err(error),
-    };
-
-    if let Err(error) = copy_contents(&source_file, &destination_file, &meta, chunk_threads)
-        .and_then(|()| fsops::apply_fd_meta(&destination_file, &meta))
-    {
-        drop(destination_file);
-        let _ = fs::remove_file(destination);
-        return Err(error);
     }
 
-    Ok(CopyOutcome::Copied)
+    let (temp, destination_file) = loop {
+        let candidate = temp_path(destination)?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    if let Err(error) = copy_into(&source_file, &destination_file, &meta, chunk_threads) {
+        drop(destination_file);
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    drop(destination_file);
+
+    finish_temp(&temp, destination, no_clobber)
 }
 
 pub fn copy_symlink(
@@ -484,6 +514,92 @@ mod tests {
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read_link(&copied).unwrap(), PathBuf::from("target"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_symlink_destination_without_touching_target() {
+        let dir = temp_dir("symlink_dest");
+        let source = dir.join("source.bin");
+        let victim = dir.join("victim.bin");
+        let destination = dir.join("destination.bin");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&victim, b"victim").unwrap();
+        symlink("victim.bin", &destination).unwrap();
+
+        assert!(matches!(
+            copy_file(&source, &destination, false, 1).unwrap(),
+            CopyOutcome::Copied
+        ));
+        assert!(!fs::symlink_metadata(&destination).unwrap().is_symlink());
+        assert_eq!(fs::read(&destination).unwrap(), b"source");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replaces_hardlink_destination_without_touching_other_link() {
+        let dir = temp_dir("hardlink_dest");
+        let source = dir.join("source.bin");
+        let other = dir.join("other.bin");
+        let destination = dir.join("destination.bin");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&other, b"old").unwrap();
+        fs::hard_link(&other, &destination).unwrap();
+
+        assert!(matches!(
+            copy_file(&source, &destination, false, 1).unwrap(),
+            CopyOutcome::Copied
+        ));
+        assert_eq!(fs::read(&destination).unwrap(), b"source");
+        assert_eq!(fs::read(&other).unwrap(), b"old");
+        assert_ne!(
+            fs::metadata(&destination).unwrap().ino(),
+            fs::metadata(&other).unwrap().ino()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_clobber_preserves_symlink_destination() {
+        let dir = temp_dir("symlink_noclobber");
+        let source = dir.join("source.bin");
+        let victim = dir.join("victim.bin");
+        let destination = dir.join("destination.bin");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&victim, b"victim").unwrap();
+        symlink("victim.bin", &destination).unwrap();
+
+        assert!(matches!(
+            copy_file(&source, &destination, true, 1).unwrap(),
+            CopyOutcome::Skipped
+        ));
+        assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_copy_leaves_no_temp_file_or_partial_destination() {
+        let dir = temp_dir("temp_cleanup");
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination");
+        fs::write(&source, b"data").unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep"), b"x").unwrap();
+
+        assert!(copy_file(&source, &destination, false, 1).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(fs::read(destination.join("keep")).unwrap(), b"x");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".fmv-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

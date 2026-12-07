@@ -79,15 +79,23 @@ fn rename_plain(source: &CString, destination: &CString) -> io::Result<()> {
     }
 }
 
+pub fn try_rename_noreplace(source: &Path, destination: &Path) -> io::Result<bool> {
+    match rename_noreplace(source, destination) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn rename_entry(
     source: &Path,
     destination: &Path,
     no_clobber: bool,
 ) -> io::Result<RenameOutcome> {
     if no_clobber {
-        return match rename_noreplace(source, destination) {
-            Ok(()) => Ok(RenameOutcome::Renamed),
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(RenameOutcome::Skipped),
+        return match try_rename_noreplace(source, destination) {
+            Ok(true) => Ok(RenameOutcome::Renamed),
+            Ok(false) => Ok(RenameOutcome::Skipped),
             Err(error) => Err(error),
         };
     }
@@ -100,9 +108,14 @@ pub fn rename_entry(
 
 pub fn create_dir(path: &Path, meta: &Metadata) -> io::Result<bool> {
     let path_c = c_path(path)?;
-    let mode = meta.mode() & 0o7777;
+    let mode = (meta.mode() & 0o7777) | 0o700;
     let result = unsafe { libc::mkdir(path_c.as_ptr(), mode as libc::mode_t) };
     if result == 0 {
+        if unsafe { libc::chmod(path_c.as_ptr(), mode as libc::mode_t) } != 0 {
+            let error = io::Error::last_os_error();
+            let _ = std::fs::remove_dir(path);
+            return Err(error);
+        }
         return Ok(true);
     }
     let error = io::Error::last_os_error();

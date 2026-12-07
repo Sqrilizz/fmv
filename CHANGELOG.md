@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Overwriting an existing destination across filesystems now replaces symlinks
+  and hard links instead of following the link or truncating the shared inode.
+- Copies to the same destination are serialized in command-line order, so
+  sources with identical names no longer interleave their bytes.
+- Directories are created writable while their contents are copied, then
+  restored to the source mode, so read-only source trees can be moved.
+- `-f` specified after `-n` now restores overwrite behavior.
+- Moving two names for the same inode now fails with "same file" instead of
+  silently succeeding.
+- Duplicate directory destinations are rejected instead of being merged.
+
+### Changed
+
+- Fresh destinations are still written directly; existing destinations are
+  overwritten through a temporary file and an atomic rename, so a failed
+  overwrite keeps the previous file intact.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

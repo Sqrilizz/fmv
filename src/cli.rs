@@ -61,7 +61,10 @@ fn parse_long(
     };
 
     match name {
-        "force" => Ok(None),
+        "force" => {
+            state.no_clobber = false;
+            Ok(None)
+        }
         "no-clobber" => {
             state.no_clobber = true;
             Ok(None)
@@ -103,7 +106,7 @@ fn parse_short(
     while index < chars.len() {
         let flag = chars[index];
         match flag {
-            'f' => {}
+            'f' => state.no_clobber = false,
             'n' => state.no_clobber = true,
             'v' => state.verbose = true,
             'T' => state.no_target_dir = true,
@@ -307,5 +310,30 @@ mod tests {
     fn accepts_help_and_version() {
         assert!(matches!(parse_args(&["--help"]).unwrap(), Invocation::Help));
         assert!(matches!(parse_args(&["-V"]).unwrap(), Invocation::Version));
+    }
+
+    #[test]
+    fn last_force_or_no_clobber_wins() {
+        let Invocation::Run(options) = parse_args(&["-n", "-f", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert!(!options.no_clobber);
+
+        let Invocation::Run(options) = parse_args(&["-f", "-n", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert!(options.no_clobber);
+
+        let Invocation::Run(options) = parse_args(&["--no-clobber", "--force", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert!(!options.no_clobber);
+
+        let Invocation::Run(options) = parse_args(&["--force", "--no-clobber", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert!(options.no_clobber);
     }
 }
