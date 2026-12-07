@@ -1,0 +1,219 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("fmv_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn file(&self, relative: &str, content: &[u8]) -> PathBuf {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut file = File::create(&path).unwrap();
+        file.write_all(content).unwrap();
+        path
+    }
+
+    fn dir(&self, relative: &str) -> PathBuf {
+        let path = self.path.join(relative);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run(args: &[&str], cwd: &Path) -> Output {
+    let binary = env!("CARGO_BIN_EXE_fmv");
+    Command::new(binary)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("failed to execute fmv")
+}
+
+fn cross_device_target() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("fmv-cross-test")
+}
+
+fn cross_device_available(source: &Path, target: &Path) -> bool {
+    let source_dev = fs::metadata(source).unwrap().dev();
+    let target_dev = match fs::metadata(target) {
+        Ok(meta) => meta.dev(),
+        Err(_) => return false,
+    };
+    source_dev != target_dev
+}
+
+#[test]
+fn moves_sources_into_directory() {
+    let dir = TestDir::new("into_dir");
+    let destination = dir.dir("dest");
+    dir.file("a.txt", b"a");
+    dir.file("b.txt", b"b");
+
+    let output = run(&["a.txt", "b.txt", "dest"], &dir.path);
+    assert!(output.status.success());
+    assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"a");
+    assert_eq!(fs::read(destination.join("b.txt")).unwrap(), b"b");
+}
+
+#[test]
+fn no_clobber_keeps_existing_destination() {
+    let dir = TestDir::new("no_clobber");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run(&["-n", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success());
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+}
+
+#[test]
+fn verbose_reports_renames() {
+    let dir = TestDir::new("verbose");
+    dir.file("a.txt", b"a");
+
+    let output = run(&["-v", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("renamed 'a.txt' -> 'b.txt'"));
+}
+
+#[test]
+fn rejects_identical_paths() {
+    let dir = TestDir::new("same_path");
+    dir.file("a.txt", b"a");
+
+    let output = run(&["-T", "a.txt", "a.txt"], &dir.path);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("same file"));
+    assert!(dir.path.join("a.txt").exists());
+}
+
+#[test]
+fn rejects_moving_directory_into_itself() {
+    let dir = TestDir::new("self_move");
+    dir.dir("tree/nested");
+
+    let output = run(&["tree", "tree/nested"], &dir.path);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("subdirectory of itself"));
+}
+
+#[test]
+fn preserves_mode_and_mtime_across_devices() {
+    let dir = TestDir::new("cross_meta");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("meta_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+
+    let source = dir.file("source.bin", b"payload");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let old_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let output = run(
+        &[source.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+    assert_eq!(meta.mtime(), 1_600_000_000);
+    assert!(!source.exists());
+    fs::remove_file(target).unwrap();
+}
+
+#[test]
+fn moves_directory_tree_across_devices() {
+    let dir = TestDir::new("cross_tree");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("tree_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+
+    dir.file("tree/a/one.bin", b"1");
+    dir.file("tree/b/two.bin", b"22");
+    symlink("../a/one.bin", dir.path.join("tree/link")).unwrap();
+
+    let output = run(
+        &[
+            dir.path.join("tree").to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(target.join("a/one.bin")).unwrap(), b"1");
+    assert_eq!(fs::read(target.join("b/two.bin")).unwrap(), b"22");
+    assert_eq!(
+        fs::read_link(target.join("link")).unwrap(),
+        Path::new("../a/one.bin")
+    );
+    assert!(!dir.path.join("tree").exists());
+    fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
+fn refuses_to_merge_non_empty_directories_across_devices() {
+    let dir = TestDir::new("cross_merge");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("merge_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("existing"), b"x").unwrap();
+
+    dir.file("tree/new", b"y");
+
+    let output = run(
+        &[
+            "-T",
+            dir.path.join("tree").to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(!output.status.success());
+    assert!(target.join("existing").exists());
+    assert!(dir.path.join("tree/new").exists());
+    fs::remove_dir_all(target).unwrap();
+}

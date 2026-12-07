@@ -1,0 +1,717 @@
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::cli::Options;
+use crate::copy::{self, CopyOutcome};
+use crate::fsops::{self, RenameOutcome};
+
+struct MoveItem {
+    source: PathBuf,
+    destination: PathBuf,
+}
+
+struct DirJob {
+    source: PathBuf,
+    destination: PathBuf,
+    meta: Metadata,
+    created: bool,
+    top: usize,
+}
+
+struct FileJob {
+    source: PathBuf,
+    destination: PathBuf,
+    symlink: bool,
+    top: usize,
+}
+
+pub fn run(options: &Options) -> ExitCode {
+    let errors = execute(options);
+    if errors.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    for error in &errors {
+        eprintln!("fmv: {error}");
+    }
+    ExitCode::FAILURE
+}
+
+fn execute(options: &Options) -> Vec<String> {
+    let (items, mut errors) = resolve_items(options);
+    if items.is_empty() {
+        return errors;
+    }
+
+    let attempts: Vec<(usize, io::Result<RenameOutcome>)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                index,
+                fsops::rename_entry(&item.source, &item.destination, options.no_clobber),
+            )
+        })
+        .collect();
+
+    let mut cross_items = Vec::new();
+    for (index, attempt) in attempts {
+        let item = &items[index];
+        match attempt {
+            Ok(RenameOutcome::Renamed) => {
+                if options.verbose {
+                    report_renamed(item);
+                }
+            }
+            Ok(RenameOutcome::Skipped) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                cross_items.push(index);
+            }
+            Err(error) => errors.push(describe_rename_error(item, &error)),
+        }
+    }
+
+    if !cross_items.is_empty() {
+        errors.extend(move_across_filesystems(&items, &cross_items, options));
+    }
+
+    errors
+}
+
+fn resolve_items(options: &Options) -> (Vec<MoveItem>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut items = Vec::new();
+
+    let (root, exact) = if let Some(target) = &options.target_dir {
+        match fs::metadata(target) {
+            Ok(meta) if meta.is_dir() => (Some(target.clone()), None),
+            Ok(_) => {
+                return (
+                    items,
+                    vec![format!("target '{}' is not a directory", target.display())],
+                );
+            }
+            Err(error) => {
+                return (
+                    items,
+                    vec![format!(
+                        "cannot access target '{}': {}",
+                        target.display(),
+                        error
+                    )],
+                );
+            }
+        }
+    } else {
+        let Some(destination) = &options.dest else {
+            return (items, vec!["missing destination file operand".to_string()]);
+        };
+        let destination_is_dir = !options.no_target_dir
+            && fs::metadata(destination)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+        if destination_is_dir {
+            (Some(destination.clone()), None)
+        } else {
+            (None, Some(destination.clone()))
+        }
+    };
+
+    if let Some(exact) = &exact
+        && options.sources.len() > 1
+    {
+        return (
+            items,
+            vec![format!("target '{}' is not a directory", exact.display())],
+        );
+    }
+
+    for source in &options.sources {
+        let destination = if let Some(root) = &root {
+            let Some(name) = source.file_name() else {
+                errors.push(format!(
+                    "cannot move '{}': it has no file name",
+                    source.display()
+                ));
+                continue;
+            };
+            root.join(name)
+        } else {
+            exact.as_ref().unwrap().clone()
+        };
+
+        let item = MoveItem {
+            source: source.clone(),
+            destination,
+        };
+
+        if item.source == item.destination {
+            errors.push(format!(
+                "'{}' and '{}' are the same file",
+                item.source.display(),
+                item.destination.display()
+            ));
+            continue;
+        }
+
+        items.push(item);
+    }
+
+    (items, errors)
+}
+
+fn validate_item(item: &MoveItem, options: &Options) -> Result<bool, String> {
+    let source_meta = fs::symlink_metadata(&item.source)
+        .map_err(|error| format!("cannot stat '{}': {}", item.source.display(), error))?;
+
+    if let Ok(destination_meta) = fs::symlink_metadata(&item.destination) {
+        if source_meta.dev() == destination_meta.dev()
+            && source_meta.ino() == destination_meta.ino()
+        {
+            return Err(format!(
+                "'{}' and '{}' are the same file",
+                item.source.display(),
+                item.destination.display()
+            ));
+        }
+        if options.no_clobber {
+            return Ok(false);
+        }
+        if destination_meta.is_dir() && !source_meta.is_dir() {
+            return Err(format!(
+                "cannot overwrite directory '{}' with non-directory '{}'",
+                item.destination.display(),
+                item.source.display()
+            ));
+        }
+        if !destination_meta.is_dir() && source_meta.is_dir() {
+            return Err(format!(
+                "cannot overwrite non-directory '{}' with directory '{}'",
+                item.destination.display(),
+                item.source.display()
+            ));
+        }
+        if destination_meta.is_dir() && source_meta.is_dir() {
+            let mut entries = fs::read_dir(&item.destination).map_err(|error| {
+                format!(
+                    "cannot read directory '{}': {}",
+                    item.destination.display(),
+                    error
+                )
+            })?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "cannot move '{}' to '{}': Directory not empty",
+                    item.source.display(),
+                    item.destination.display()
+                ));
+            }
+            drop(entries);
+            fs::remove_dir(&item.destination).map_err(|error| {
+                format!(
+                    "cannot remove target '{}': {}",
+                    item.destination.display(),
+                    error
+                )
+            })?;
+        }
+    } else if let Some(parent) = item.destination.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "cannot move '{}' to '{}': destination directory does not exist",
+            item.source.display(),
+            item.destination.display()
+        ));
+    }
+
+    if source_meta.is_dir() && destination_inside_source(&source_meta, &item.destination) {
+        return Err(format!(
+            "cannot move '{}' to a subdirectory of itself, '{}'",
+            item.source.display(),
+            item.destination.display()
+        ));
+    }
+
+    Ok(true)
+}
+
+fn destination_inside_source(source_meta: &Metadata, destination: &Path) -> bool {
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    let mut current = if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    };
+
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.dev() == source_meta.dev() && meta.ino() == source_meta.ino() {
+                return true;
+            }
+        } else {
+            return false;
+        }
+        match current.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => {
+                if let Ok(meta) = fs::symlink_metadata(".") {
+                    return meta.dev() == source_meta.dev() && meta.ino() == source_meta.ino();
+                }
+                return false;
+            }
+            Some(parent) => current = parent.to_path_buf(),
+            None => return false,
+        }
+    }
+}
+
+fn report_renamed(item: &MoveItem) {
+    println!(
+        "renamed '{}' -> '{}'",
+        item.source.display(),
+        item.destination.display()
+    );
+}
+
+fn describe_rename_error(item: &MoveItem, error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(libc::EISDIR) => format!(
+            "cannot overwrite directory '{}' with non-directory '{}'",
+            item.destination.display(),
+            item.source.display()
+        ),
+        Some(libc::ENOTDIR) => format!(
+            "cannot overwrite non-directory '{}' with directory '{}'",
+            item.destination.display(),
+            item.source.display()
+        ),
+        Some(libc::ENOTEMPTY) | Some(libc::EEXIST) => format!(
+            "cannot move '{}' to '{}': Directory not empty",
+            item.source.display(),
+            item.destination.display()
+        ),
+        Some(libc::EINVAL)
+            if fs::symlink_metadata(&item.source)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false) =>
+        {
+            format!(
+                "cannot move '{}' to a subdirectory of itself, '{}'",
+                item.source.display(),
+                item.destination.display()
+            )
+        }
+        _ => format!(
+            "cannot move '{}' to '{}': {}",
+            item.source.display(),
+            item.destination.display(),
+            error
+        ),
+    }
+}
+
+fn move_across_filesystems(
+    items: &[MoveItem],
+    cross_items: &[usize],
+    options: &Options,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut dirs: Vec<DirJob> = Vec::new();
+    let mut files: Vec<FileJob> = Vec::new();
+    let mut failed = vec![false; cross_items.len()];
+
+    for (top, &index) in cross_items.iter().enumerate() {
+        let item = &items[index];
+        match validate_item(item, options) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                failed[top] = true;
+                errors.push(error);
+                continue;
+            }
+        }
+        if let Err(error) = plan_entry(
+            &item.source,
+            &item.destination,
+            top,
+            &mut dirs,
+            &mut files,
+            &mut errors,
+        ) {
+            failed[top] = true;
+            errors.push(error);
+        }
+    }
+
+    let chunk_threads = if files.len() == 1 { options.threads } else { 1 };
+
+    let results = parallel_collect(&files, options.threads, |job| {
+        let outcome = if job.symlink {
+            copy::copy_symlink(&job.source, &job.destination, options.no_clobber)
+        } else {
+            copy::copy_file(
+                &job.source,
+                &job.destination,
+                options.no_clobber,
+                chunk_threads,
+            )
+        };
+
+        match outcome {
+            Ok(CopyOutcome::Copied) => match fs::remove_file(&job.source) {
+                Ok(()) => Ok(job.top),
+                Err(error) => Err((
+                    job.top,
+                    format!("cannot remove '{}': {}", job.source.display(), error),
+                )),
+            },
+            Ok(CopyOutcome::Skipped) => Ok(job.top),
+            Err(error) => Err((
+                job.top,
+                format!(
+                    "cannot copy '{}' to '{}': {}",
+                    job.source.display(),
+                    job.destination.display(),
+                    error
+                ),
+            )),
+        }
+    });
+
+    for (_, result) in results {
+        if let Err((top, error)) = result {
+            failed[top] = true;
+            errors.push(error);
+        }
+    }
+
+    for job in dirs.iter().rev() {
+        if job.created
+            && let Err(error) = fsops::apply_dir_meta(&job.destination, &job.meta)
+        {
+            failed[job.top] = true;
+            errors.push(format!(
+                "cannot set attributes on '{}': {}",
+                job.destination.display(),
+                error
+            ));
+        }
+    }
+
+    for job in dirs.iter().rev() {
+        match fs::remove_dir(&job.source) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST) | Some(libc::ENOENT)
+                ) => {}
+            Err(error) => {
+                failed[job.top] = true;
+                errors.push(format!(
+                    "cannot remove '{}': {}",
+                    job.source.display(),
+                    error
+                ));
+            }
+        }
+    }
+
+    for (top, &index) in cross_items.iter().enumerate() {
+        if !failed[top] && options.verbose {
+            report_renamed(&items[index]);
+        }
+    }
+
+    errors
+}
+
+fn plan_entry(
+    source: &Path,
+    destination: &Path,
+    top: usize,
+    dirs: &mut Vec<DirJob>,
+    files: &mut Vec<FileJob>,
+    errors: &mut Vec<String>,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|error| format!("cannot stat '{}': {}", source.display(), error))?;
+
+    if meta.is_symlink() {
+        files.push(FileJob {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            symlink: true,
+            top,
+        });
+        return Ok(());
+    }
+    if meta.is_file() {
+        files.push(FileJob {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+            symlink: false,
+            top,
+        });
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "cannot move '{}': unsupported file type",
+            source.display()
+        ));
+    }
+
+    plan_directory(source, destination, meta, top, dirs, files, errors)
+}
+
+fn plan_directory(
+    source: &Path,
+    destination: &Path,
+    meta: Metadata,
+    top: usize,
+    dirs: &mut Vec<DirJob>,
+    files: &mut Vec<FileJob>,
+    errors: &mut Vec<String>,
+) -> Result<(), String> {
+    let created = fsops::create_dir(destination, &meta).map_err(|error| {
+        format!(
+            "cannot create directory '{}': {}",
+            destination.display(),
+            error
+        )
+    })?;
+
+    dirs.push(DirJob {
+        source: source.to_path_buf(),
+        destination: destination.to_path_buf(),
+        meta,
+        created,
+        top,
+    });
+
+    let entries = fs::read_dir(source)
+        .map_err(|error| format!("cannot read directory '{}': {}", source.display(), error))?;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(format!(
+                    "cannot read directory '{}': {}",
+                    source.display(),
+                    error
+                ));
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                errors.push(format!(
+                    "cannot stat '{}': {}",
+                    entry.path().display(),
+                    error
+                ));
+                continue;
+            }
+        };
+        let child_source = entry.path();
+        let child_destination = destination.join(entry.file_name());
+
+        if file_type.is_dir() {
+            let child_meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    errors.push(format!(
+                        "cannot stat '{}': {}",
+                        child_source.display(),
+                        error
+                    ));
+                    continue;
+                }
+            };
+            if let Err(error) = plan_directory(
+                &child_source,
+                &child_destination,
+                child_meta,
+                top,
+                dirs,
+                files,
+                errors,
+            ) {
+                errors.push(error);
+            }
+        } else if file_type.is_file() {
+            files.push(FileJob {
+                source: child_source,
+                destination: child_destination,
+                symlink: false,
+                top,
+            });
+        } else if file_type.is_symlink() {
+            files.push(FileJob {
+                source: child_source,
+                destination: child_destination,
+                symlink: true,
+                top,
+            });
+        } else {
+            errors.push(format!(
+                "cannot move '{}': unsupported file type",
+                child_source.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn parallel_collect<T, R, F>(items: &[T], threads: usize, handler: F) -> Vec<(usize, R)>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = threads.min(items.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let collected = Mutex::new(Vec::with_capacity(items.len()));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= items.len() {
+                        break;
+                    }
+                    let result = handler(&items[index]);
+                    collected.lock().unwrap().push((index, result));
+                }
+            });
+        }
+    });
+
+    let mut results = collected.into_inner().unwrap();
+    results.sort_by_key(|(index, _)| *index);
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Options {
+        Options {
+            no_clobber: false,
+            verbose: false,
+            no_target_dir: false,
+            target_dir: None,
+            threads: 4,
+            sources,
+            dest,
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("fmv_ops_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn rejects_multiple_sources_with_file_target() {
+        let dir = temp_dir("multi_file_target");
+        let first = dir.join("a");
+        let second = dir.join("b");
+        let destination = dir.join("c");
+        fs::write(&first, b"1").unwrap();
+        fs::write(&second, b"2").unwrap();
+        fs::write(&destination, b"3").unwrap();
+
+        let options = options(vec![first, second], Some(destination));
+        let (items, errors) = resolve_items(&options);
+        assert!(items.is_empty());
+        assert!(errors[0].contains("not a directory"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_moving_directory_into_itself() {
+        let dir = temp_dir("self");
+        let source = dir.join("tree");
+        fs::create_dir_all(source.join("nested")).unwrap();
+
+        let options = options(vec![source.clone()], Some(source.join("nested")));
+        let item = MoveItem {
+            source: source.clone(),
+            destination: source.join("nested"),
+        };
+        let error = validate_item(&item, &options).unwrap_err();
+        assert!(error.contains("subdirectory of itself"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_identical_source_and_destination() {
+        let dir = temp_dir("same_path");
+        let source = dir.join("a");
+        fs::write(&source, b"x").unwrap();
+
+        let options = options(vec![source.clone()], Some(source));
+        let (items, errors) = resolve_items(&options);
+        assert!(items.is_empty());
+        assert!(errors[0].contains("same file"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_clobber_drops_existing_destination() {
+        let dir = temp_dir("noclobber");
+        let source = dir.join("a");
+        let destination = dir.join("b");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&destination, b"dest").unwrap();
+
+        let mut options = options(vec![source.clone()], Some(destination.clone()));
+        options.no_clobber = true;
+        assert!(execute(&options).is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"source");
+        assert_eq!(fs::read(&destination).unwrap(), b"dest");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moves_multiple_sources_into_directory() {
+        let dir = temp_dir("multi");
+        let destination = dir.join("dest");
+        fs::create_dir(&destination).unwrap();
+        let first = dir.join("a");
+        let second = dir.join("b");
+        fs::write(&first, b"1").unwrap();
+        fs::write(&second, b"2").unwrap();
+
+        let options = options(
+            vec![first.clone(), second.clone()],
+            Some(destination.clone()),
+        );
+        assert!(execute(&options).is_empty());
+        assert!(destination.join("a").is_file());
+        assert!(destination.join("b").is_file());
+        assert!(!first.exists());
+        assert!(!second.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
