@@ -1,7 +1,7 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,14 +75,13 @@ fn write_all_at(fd: libc::c_int, mut data: &[u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
-fn copy_fallback(
+fn copy_span(
     source_fd: libc::c_int,
     destination_fd: libc::c_int,
     offset: u64,
     end: u64,
+    buffer: &mut [u8],
 ) -> io::Result<()> {
-    let buffer_size = ((end - offset).min(COPY_BUFFER_SIZE as u64)).max(1) as usize;
-    let mut buffer = vec![0u8; buffer_size];
     let mut position = offset;
     while position < end {
         let wanted = (end - position).min(buffer.len() as u64) as usize;
@@ -114,13 +113,89 @@ fn copy_fallback(
     Ok(())
 }
 
+enum Extent {
+    Data { start: u64, end: u64 },
+    Unsupported,
+    End,
+}
+
+fn seek_data(source_fd: libc::c_int, offset: u64, end: u64) -> io::Result<Extent> {
+    let data = unsafe { libc::lseek(source_fd, offset as libc::off_t, libc::SEEK_DATA) };
+    if data < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENXIO) => Ok(Extent::End),
+            Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOSYS) => {
+                Ok(Extent::Unsupported)
+            }
+            _ => Err(error),
+        };
+    }
+    let start = data as u64;
+    if start >= end {
+        return Ok(Extent::End);
+    }
+
+    let hole = unsafe { libc::lseek(source_fd, start as libc::off_t, libc::SEEK_HOLE) };
+    if hole < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENXIO) => Ok(Extent::Data { start, end }),
+            Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOSYS) => {
+                Ok(Extent::Unsupported)
+            }
+            _ => Err(error),
+        };
+    }
+    let finish = (hole as u64).min(end);
+    if finish <= start {
+        return Ok(Extent::Unsupported);
+    }
+    Ok(Extent::Data { start, end: finish })
+}
+
+fn copy_fallback(
+    source_fd: libc::c_int,
+    destination_fd: libc::c_int,
+    offset: u64,
+    end: u64,
+    sparse: bool,
+) -> io::Result<()> {
+    let buffer_size = ((end - offset).min(COPY_BUFFER_SIZE as u64)).max(1) as usize;
+    let mut buffer = vec![0u8; buffer_size];
+
+    if !sparse {
+        return copy_span(source_fd, destination_fd, offset, end, &mut buffer);
+    }
+
+    let mut position = offset;
+    while position < end {
+        match seek_data(source_fd, position, end)? {
+            Extent::Data { start, end: finish } => {
+                copy_span(source_fd, destination_fd, start, finish, &mut buffer)?;
+                position = finish;
+            }
+            Extent::Unsupported => {
+                return copy_span(source_fd, destination_fd, position, end, &mut buffer);
+            }
+            Extent::End => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 fn copy_range(
     source_fd: libc::c_int,
     destination_fd: libc::c_int,
     offset: u64,
     length: u64,
+    sparse: bool,
 ) -> io::Result<()> {
     let end = offset + length;
+    if sparse {
+        return copy_fallback(source_fd, destination_fd, offset, end, true);
+    }
+
     let mut position = offset;
     while position < end {
         let mut source_offset = position as libc::off_t;
@@ -151,7 +226,7 @@ fn copy_range(
             continue;
         }
         if copy_needs_fallback(&error) {
-            return copy_fallback(source_fd, destination_fd, position, end);
+            return copy_fallback(source_fd, destination_fd, position, end, sparse);
         }
         return Err(error);
     }
@@ -163,12 +238,13 @@ fn copy_chunks(
     destination_fd: libc::c_int,
     size: u64,
     threads: usize,
+    sparse: bool,
 ) -> io::Result<()> {
     let workers = (threads as u64)
         .min((size / CHUNK_MIN_SIZE).max(1))
         .min(MAX_COPY_WORKERS as u64) as usize;
     if workers <= 1 {
-        return copy_range(source_fd, destination_fd, 0, size);
+        return copy_range(source_fd, destination_fd, 0, size, sparse);
     }
 
     let rough = size.div_ceil(workers as u64);
@@ -179,7 +255,9 @@ fn copy_chunks(
         let mut start = 0u64;
         while start < size {
             let length = chunk.min(size - start);
-            handles.push(scope.spawn(move || copy_range(source_fd, destination_fd, start, length)));
+            handles.push(
+                scope.spawn(move || copy_range(source_fd, destination_fd, start, length, sparse)),
+            );
             start += chunk;
         }
 
@@ -210,11 +288,13 @@ fn copy_contents(
     chunk_threads: usize,
 ) -> io::Result<()> {
     let size = meta.len();
+    let sparse = meta.blocks().saturating_mul(512) < size;
     copy_chunks(
         source.as_raw_fd(),
         destination.as_raw_fd(),
         size,
         chunk_threads,
+        sparse,
     )?;
     destination.set_len(size)
 }
@@ -404,6 +484,47 @@ mod tests {
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read_link(&copied).unwrap(), PathBuf::from("target"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preserves_sparse_layout() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let dir = temp_dir("sparse");
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        let size = 16 * 1024 * 1024;
+
+        let file = File::create(&source).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let mut file = OpenOptions::new().write(true).open(&source).unwrap();
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        file.write_all(b"hello").unwrap();
+        drop(file);
+
+        if fs::metadata(&source).unwrap().blocks() * 512 >= size {
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        assert!(matches!(
+            copy_file(&source, &destination, false, 4).unwrap(),
+            CopyOutcome::Copied
+        ));
+        let meta = fs::metadata(&destination).unwrap();
+        assert_eq!(meta.len(), size);
+        assert!(
+            meta.blocks() * 512 < size,
+            "destination lost its sparse layout: {} blocks",
+            meta.blocks()
+        );
+        let mut copied = File::open(&destination).unwrap();
+        copied.seek(SeekFrom::Start(4096)).unwrap();
+        let mut data = [0u8; 5];
+        copied.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"hello");
         fs::remove_dir_all(dir).unwrap();
     }
 

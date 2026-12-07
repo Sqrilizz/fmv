@@ -20,6 +20,8 @@ moves, with parity on same-filesystem renames.
 - Mode, owner (when running as root), and timestamps are preserved. Symlinks
   are recreated as symlinks. Directories are created with their source mode and
   receive attributes after their contents are copied.
+- Sparse files keep their holes: the `pread`/`pwrite` fallback walks `SEEK_DATA`
+  and `SEEK_HOLE` instead of materializing zero blocks.
 
 ## Usage
 
@@ -75,8 +77,7 @@ preservation.
 
 Not implemented yet: `-i`/`--interactive`, `-b`/`--backup`, `-u`/`--update`,
 `--preserve`, extended attributes, ACLs, SELinux contexts, and preserving hard
-links inside a moved directory tree. Sparse files may become dense when the
-`pread`/`pwrite` fallback is used. Cross-device copies write directly to the
+links inside a moved directory tree. Cross-device copies write directly to the
 destination name (like `mv`), so an interrupted copy can leave a partial file.
 
 Exit status is 0 when every operand was moved and 1 otherwise.
