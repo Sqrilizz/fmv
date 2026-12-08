@@ -15,6 +15,10 @@ fn main() -> ExitCode {
             println!("fmv {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(cli::Invocation::Completions(shell)) => {
+            print!("{}", cli::completions(shell));
+            ExitCode::SUCCESS
+        }
         Ok(cli::Invocation::Run(options)) => ops::run(&options),
         Err(message) => {
             eprintln!("fmv: {message}");

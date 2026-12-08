@@ -24,9 +24,17 @@ pub struct Options {
     pub dest: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
 pub enum Invocation {
     Help,
     Version,
+    Completions(CompletionShell),
     Run(Options),
 }
 
@@ -115,6 +123,23 @@ fn parse_long(
                 .ok_or_else(|| "--threads requires a numeric value".to_string())?;
             state.threads = Some(parse_threads(value)?);
             Ok(None)
+        }
+        "generate-completions" => {
+            let value = take_value(inline_value, iterator, "--generate-completions")?;
+            let value = value
+                .to_str()
+                .ok_or_else(|| "--generate-completions requires bash, zsh, or fish".to_string())?;
+            let shell = match value {
+                "bash" => CompletionShell::Bash,
+                "zsh" => CompletionShell::Zsh,
+                "fish" => CompletionShell::Fish,
+                other => {
+                    return Err(format!(
+                        "unsupported shell '{other}': expected bash, zsh, or fish"
+                    ));
+                }
+            };
+            Ok(Some(Invocation::Completions(shell)))
         }
         "help" => Ok(Some(Invocation::Help)),
         "version" => Ok(Some(Invocation::Version)),
@@ -272,10 +297,84 @@ Move or rename files and directories.
   -t, --target-directory=DIR  move all SOURCE arguments into DIR
   -T, --no-target-directory   treat DEST as a normal file
   -j, --threads=N             worker threads (default: available CPUs, max 8)
+      --generate-completions=SHELL
+                              print shell completions (bash, zsh, fish)
   -h, --help                  display this help and exit
   -V, --version               output version information and exit
 "
 }
+
+pub fn completions(shell: CompletionShell) -> &'static str {
+    match shell {
+        CompletionShell::Bash => BASH_COMPLETIONS,
+        CompletionShell::Zsh => ZSH_COMPLETIONS,
+        CompletionShell::Fish => FISH_COMPLETIONS,
+    }
+}
+
+const BASH_COMPLETIONS: &str = r#"_fmv() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    case "$prev" in
+        -t|--target-directory)
+            COMPREPLY=( $(compgen -d -- "$cur") )
+            return 0
+            ;;
+        -j|--threads|--generate-completions)
+            return 0
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "-f --force -i --interactive -n --no-clobber -u --update -v --verbose --json --dry-run -t --target-directory -T --no-target-directory -j --threads --generate-completions -h --help -V --version" -- "$cur") )
+        return 0
+    fi
+
+    COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _fmv fmv
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef fmv
+
+_arguments \
+    '(-f --force)'{-f,--force}'[do not prompt before overwriting]' \
+    '(-i --interactive)'{-i,--interactive}'[prompt before overwriting]' \
+    '(-n --no-clobber)'{-n,--no-clobber}'[do not overwrite an existing file]' \
+    '-u[update only newer files]' \
+    '--update[update only newer files]' \
+    '-v[explain what is being done]' \
+    '--verbose[explain what is being done]' \
+    '--json[emit machine-readable JSON events]' \
+    '--dry-run[show what would happen without changing anything]' \
+    '(-t --target-directory)'{-t,--target-directory}'[move all sources into DIR]:directory:_files -/' \
+    '(-T --no-target-directory)'{-T,--no-target-directory}'[treat DEST as a normal file]' \
+    '(-j --threads)'{-j,--threads}'[worker threads]:threads:' \
+    '--generate-completions=[print shell completions]:shell:(bash zsh fish)' \
+    '(-h --help)'{-h,--help}'[display help]' \
+    '(-V --version)'{-V,--version}'[output version]' \
+    '*:file:_files'
+
+_fmv "$@"
+"#;
+
+const FISH_COMPLETIONS: &str = r#"complete -c fmv -s f -l force -d 'Do not prompt before overwriting'
+complete -c fmv -s i -l interactive -d 'Prompt before overwriting'
+complete -c fmv -s n -l no-clobber -d 'Do not overwrite an existing file'
+complete -c fmv -s u -l update -d 'Move only when SOURCE is newer than DEST'
+complete -c fmv -s v -l verbose -d 'Explain what is being done'
+complete -c fmv -l json -d 'Emit machine-readable JSON events'
+complete -c fmv -l dry-run -d 'Show what would happen without changing anything'
+complete -c fmv -s t -l target-directory -r -d 'Move all sources into DIR'
+complete -c fmv -s T -l no-target-directory -d 'Treat DEST as a normal file'
+complete -c fmv -s j -l threads -r -d 'Worker threads'
+complete -c fmv -l generate-completions -r -a 'bash zsh fish' -d 'Print shell completions'
+complete -c fmv -s h -l help -d 'Display help'
+complete -c fmv -s V -l version -d 'Output version'
+complete -c fmv -F
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -357,6 +456,23 @@ mod tests {
     fn accepts_help_and_version() {
         assert!(matches!(parse_args(&["--help"]).unwrap(), Invocation::Help));
         assert!(matches!(parse_args(&["-V"]).unwrap(), Invocation::Version));
+    }
+
+    #[test]
+    fn parses_completion_shells() {
+        assert!(matches!(
+            parse_args(&["--generate-completions", "bash"]).unwrap(),
+            Invocation::Completions(CompletionShell::Bash)
+        ));
+        assert!(matches!(
+            parse_args(&["--generate-completions=zsh"]).unwrap(),
+            Invocation::Completions(CompletionShell::Zsh)
+        ));
+        assert!(matches!(
+            parse_args(&["--generate-completions", "fish"]).unwrap(),
+            Invocation::Completions(CompletionShell::Fish)
+        ));
+        assert!(parse_args(&["--generate-completions", "powershell"]).is_err());
     }
 
     #[test]

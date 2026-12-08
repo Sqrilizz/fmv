@@ -1,0 +1,111 @@
+.TH FMV 1 "2026-12-08" "fmv" "User Commands"
+.SH NAME
+fmv \- fast, multi-threaded file mover for Linux
+.SH SYNOPSIS
+.B fmv
+[\fIOPTION\fR]... \fISOURCE\fR... \fIDEST\fR
+.br
+.B fmv
+[\fIOPTION\fR]... \fB\-t\fR \fIDIRECTORY\fR \fISOURCE\fR...
+.SH DESCRIPTION
+.B fmv
+moves or renames files, directories, and symbolic links. Same-filesystem
+operations use
+.BR renameat2 (2)
+with
+.BR RENAME_NOREPLACE ;
+cross-filesystem operations copy data in parallel and then remove the source.
+.PP
+Mode, owner (when running as root), timestamps, symbolic links, sparse file
+holes, and hard links inside a moved tree are preserved.
+.SH OPTIONS
+.TP
+.BR \-f ", " \-\-force
+Do not prompt before overwriting. This is the default.
+.TP
+.BR \-i ", " \-\-interactive
+Prompt before overwriting. A declined overwrite exits with status 1.
+.TP
+.BR \-n ", " \-\-no\-clobber
+Do not overwrite an existing destination.
+.TP
+.BR \-u ", " \-\-update
+Move only when the source is strictly newer than an existing non-directory
+destination.
+.TP
+.BR \-v ", " \-\-verbose
+Print each successful operation.
+.TP
+.B \-\-json
+Write one JSON object per line to stdout. Event types are
+.BR moved ,
+.BR skipped ,
+.BR error ,
+and
+.BR summary .
+Skip reasons are
+.BR exists ,
+.BR "not newer" ,
+and
+.BR declined .
+.TP
+.B \-\-dry\-run
+Validate operands and report planned actions without modifying the filesystem.
+Reports one event per operand; it does not recurse into directories.
+.TP
+.BR \-t ", " \-\-target\-directory =\fIDIR\fR
+Move all sources into \fIDIR\fR.
+.TP
+.BR \-T ", " \-\-no\-target\-directory
+Treat the destination as a normal file, even if it is a directory.
+.TP
+.BR \-j ", " \-\-threads =\fIN\fR
+Use \fIN\fR worker threads. The default is the number of available CPUs, capped
+at 8.
+.TP
+.B \-\-generate\-completions =\fISHELL\fR
+Print shell completions for
+.BR bash ,
+.BR zsh ,
+or
+.BR fish .
+.TP
+.BR \-h ", " \-\-help
+Display help and exit.
+.TP
+.BR \-V ", " \-\-version
+Display version information and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Every operand was moved, or was intentionally skipped by
+.BR \-n " or " \-u .
+.TP
+.B 1
+At least one operand failed, or an interactive overwrite was declined.
+.SH EXAMPLES
+.TP
+.B fmv build/*.o /tmp/objects/
+Move object files into a directory.
+.TP
+.B fmv \-j8 photo\-*.jpg /mnt/archive/
+Use eight copy workers for a cross-filesystem move.
+.TP
+.B fmv \-\-dry\-run \-i old/ /backup/
+Show what would happen before running interactively.
+.TP
+.B fmv \-\-json \-n a b
+Emit machine-readable skip and summary events.
+.SH NOTES
+A fresh destination is written directly; overwriting an existing destination
+goes through a temporary file in the destination directory followed by an
+atomic rename. Hard-link preservation is disabled under
+.BR \-n ,
+.BR \-i ,
+and
+.BR \-u .
+.SH SEE ALSO
+.BR mv (1),
+.BR cp (1),
+.BR renameat2 (2),
+.BR copy_file_range (2)

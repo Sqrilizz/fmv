@@ -55,6 +55,17 @@ install -m 755 fmv-v0.2.0-x86_64-linux-musl/fmv ~/.local/bin/
 
 Arch Linux packaging lives in [`packaging/aur`](packaging/aur).
 
+Shell completions:
+
+```bash
+fmv --generate-completions bash > ~/.local/share/bash-completion/completions/fmv
+fmv --generate-completions zsh  > ~/.zfunc/_fmv
+fmv --generate-completions fish > ~/.config/fish/completions/fmv.fish
+```
+
+A man page is installed by the AUR package and shipped in release tarballs as
+`fmv.1`.
+
 ## Usage
 
 ```

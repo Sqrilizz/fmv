@@ -35,6 +35,8 @@ jobs:
           strip "target/${{ matrix.target }}/release/fmv"
           install -D "target/${{ matrix.target }}/release/fmv" \
             "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}/fmv"
+          install -D "docs/fmv.1" \
+            "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}/fmv.1"
           tar -czf "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}.tar.gz" \
             "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}"
           rm -rf "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}"
