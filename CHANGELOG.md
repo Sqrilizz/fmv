@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/stress.sh` for repeated cross-device tree moves under memory and
+  file-descriptor limits, with temporary-file checks.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

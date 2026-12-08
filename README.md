@@ -135,6 +135,20 @@ cargo build --release
 FMV=$PWD/target/release/fmv ./bench/bench.sh
 ```
 
+### Stability checks
+
+`scripts/stress.sh` moves a generated tree back and forth between two
+filesystems under a low file-descriptor and virtual-memory limit, and checks for
+leftover temporary files:
+
+```bash
+cargo build --release
+FMV=$PWD/target/release/fmv FILES=2000 CYCLES=3 ./scripts/stress.sh
+```
+
+CI also runs a GNU `mv` differential suite and a nightly
+AddressSanitizer/LeakSanitizer pass over a real cross-device tree move.
+
 ### Large-file stability
 
 `bench/bench.sh` tops out at 256 MiB. For sustained throughput use

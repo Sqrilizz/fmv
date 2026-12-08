@@ -33,6 +33,14 @@ jobs:
           FMV_REQUIRE_CROSS_DEVICE: "1"
         run: cargo test
 
+      - name: Run the cross-device stress loop
+        run: |
+          FMV=target/debug/fmv \
+          FILES=500 CYCLES=2 \
+          SRC=/tmp/fmv-stress/src \
+          DST=target/fmv-cross-test/stress \
+          ./scripts/stress.sh
+
       - name: Unmount the cross-device target
         if: always()
         run: sudo umount target/fmv-cross-test
