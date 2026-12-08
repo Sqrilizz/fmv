@@ -40,6 +40,42 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build with AddressSanitizer
+        run: RUSTFLAGS="-Zsanitizer=address" cargo build --target x86_64-unknown-linux-gnu
+
+      - name: Mount a tmpfs for the cross-device copy
+        run: |
+          mkdir -p target/asan-dst
+          sudo mount -t tmpfs -o size=64m tmpfs target/asan-dst
+
+      - name: Run under LeakSanitizer
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: |
+          src=$(mktemp -d)
+          mkdir -p "$src/tree/sub"
+          printf payload > "$src/tree/a"
+          ln "$src/tree/a" "$src/tree/b"
+          ln -s a "$src/tree/link"
+          printf nested > "$src/tree/sub/c"
+          target/x86_64-unknown-linux-gnu/debug/fmv --json "$src/tree" target/asan-dst/tree
+          rm -rf "$src"
+
+      - name: Unmount the sanitizer target
+        if: always()
+        run: sudo umount target/asan-dst
+
   msrv:
     runs-on: ubuntu-latest
     steps:
