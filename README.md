@@ -30,9 +30,9 @@ tree moves, with parity on same-filesystem renames.
   are recreated as symlinks. Directories are created with their source mode and
   receive attributes after their contents are copied.
 - Hard links inside a moved tree are recreated with `link(2)` after the first
-  file is copied, instead of duplicating the data. Under `-n`, hard-linked
-  siblings are copied independently because the first destination may already
-  exist.
+  file is copied, instead of duplicating the data. Under `-n`, `-i`, or `-u`,
+  hard-linked siblings are copied independently because the first destination
+  may already exist or be skipped.
 - Sparse files keep their holes: the `pread`/`pwrite` fallback walks `SEEK_DATA`
   and `SEEK_HOLE` instead of materializing zero blocks.
 
@@ -64,7 +64,9 @@ fmv [OPTION]... -t DIRECTORY SOURCE...
 
 ```
 -f, --force                 do not prompt before overwriting (default)
+-i, --interactive           prompt before overwriting
 -n, --no-clobber            do not overwrite an existing file
+-u, --update                move only when SOURCE is newer than DEST
 -v, --verbose               explain what is being done
     --json                  emit machine-readable JSON events
     --dry-run               show what would happen without changing anything
@@ -98,8 +100,8 @@ fmv --dry-run --json -n old/ /backup/
 
 Event types are `moved` / `would_move`, `skipped` / `would_skip`, `error`, and
 `summary`. Move events include `source`, `destination`, and `mode` (`rename` or
-`copy`). Dry-run reports one event per operand; it does not recurse into
-directories.
+`copy`). Skip reasons are `exists`, `not newer`, and `declined`. Dry-run reports
+one event per operand; it does not recurse into directories.
 
 ## Benchmarks
 
@@ -159,14 +161,18 @@ before blaming the mover; when `Critical Warning` is `0x02`, both `mv` and
 ## Compatibility
 
 Implemented: move/rename of files, directories, and symlinks; multiple sources;
-`-t`, `-T`, `-n`, `-v`, `-j`; `--json`, `--dry-run`; cross-device recursion;
-mode and timestamp preservation; hard links inside a moved tree. Duplicate
-source names that target the same destination are applied in command-line
-order, so the last source wins as with `mv`.
+`-t`, `-T`, `-i`, `-n`, `-u`, `-v`, `-j`; `--json`, `--dry-run`; cross-device
+recursion; mode and timestamp preservation; hard links inside a moved tree.
+Duplicate source names that target the same destination are applied in
+command-line order, so the last source wins as with `mv`.
 
-Not implemented yet: `-i`/`--interactive`, `-b`/`--backup`, `-u`/`--update`,
-`--preserve`, extended attributes, ACLs, and SELinux contexts. Copies to a new
-destination are written
+`-u` uses a strict timestamp comparison for non-directory sources: an equal
+mtime is not enough to overwrite. Directories keep their normal `mv` semantics.
+`-i` reads answers from stdin and a declined overwrite exits with status 1,
+matching GNU `mv`.
+
+Not implemented yet: `-b`/`--backup`, `--preserve`, extended attributes, ACLs,
+and SELinux contexts. Copies to a new destination are written
 directly (like `mv`), so an interrupted copy can leave a partial file;
 overwrites of an existing destination go through a temporary file and an atomic
 rename, so an interrupted overwrite leaves the old destination untouched.

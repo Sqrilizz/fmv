@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `-i`/`--interactive` prompts before overwriting and exits with status 1 when
+  the overwrite is declined, matching GNU `mv`.
+- `-u`/`--update` moves only when the source is strictly newer than the
+  destination.
+- `--json` skip events now include `not newer` and `declined` reasons.
 - Hard links inside a cross-filesystem moved tree are recreated with `link(2)`
   instead of being copied as independent files.
 

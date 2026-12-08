@@ -4,8 +4,16 @@ use std::path::PathBuf;
 pub const MAX_THREADS: usize = 256;
 pub const DEFAULT_MAX_THREADS: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Overwrite {
+    Force,
+    NoClobber,
+    Interactive,
+}
+
 pub struct Options {
-    pub no_clobber: bool,
+    pub overwrite: Overwrite,
+    pub update: bool,
     pub verbose: bool,
     pub json: bool,
     pub dry_run: bool,
@@ -64,11 +72,19 @@ fn parse_long(
 
     match name {
         "force" => {
-            state.no_clobber = false;
+            state.overwrite = Overwrite::Force;
             Ok(None)
         }
         "no-clobber" => {
-            state.no_clobber = true;
+            state.overwrite = Overwrite::NoClobber;
+            Ok(None)
+        }
+        "interactive" => {
+            state.overwrite = Overwrite::Interactive;
+            Ok(None)
+        }
+        "update" => {
+            state.update = true;
             Ok(None)
         }
         "verbose" => {
@@ -116,8 +132,10 @@ fn parse_short(
     while index < chars.len() {
         let flag = chars[index];
         match flag {
-            'f' => state.no_clobber = false,
-            'n' => state.no_clobber = true,
+            'f' => state.overwrite = Overwrite::Force,
+            'n' => state.overwrite = Overwrite::NoClobber,
+            'i' => state.overwrite = Overwrite::Interactive,
+            'u' => state.update = true,
             'v' => state.verbose = true,
             'T' => state.no_target_dir = true,
             'h' => return Ok(Some(Invocation::Help)),
@@ -149,7 +167,8 @@ fn parse_short(
 }
 
 struct ParseState {
-    no_clobber: bool,
+    overwrite: Overwrite,
+    update: bool,
     verbose: bool,
     json: bool,
     dry_run: bool,
@@ -161,7 +180,8 @@ struct ParseState {
 pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
     let mut iterator = arguments.peekable();
     let mut state = ParseState {
-        no_clobber: false,
+        overwrite: Overwrite::Force,
+        update: false,
         verbose: false,
         json: false,
         dry_run: false,
@@ -223,7 +243,8 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
     };
 
     Ok(Invocation::Run(Options {
-        no_clobber: state.no_clobber,
+        overwrite: state.overwrite,
+        update: state.update,
         verbose: state.verbose,
         json: state.json,
         dry_run: state.dry_run,
@@ -242,7 +263,9 @@ pub fn help() -> &'static str {
 Move or rename files and directories.
 
   -f, --force                 do not prompt before overwriting (default)
+  -i, --interactive           prompt before overwriting
   -n, --no-clobber            do not overwrite an existing file
+  -u, --update                move only when SOURCE is newer than DEST
   -v, --verbose               explain what is being done
       --json                  emit machine-readable JSON events
       --dry-run               show what would happen without changing anything
@@ -292,7 +315,7 @@ mod tests {
         let Invocation::Run(options) = invocation else {
             panic!("expected run invocation");
         };
-        assert!(options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::NoClobber);
         assert!(options.verbose);
         assert_eq!(options.threads, 4);
     }
@@ -313,7 +336,7 @@ mod tests {
         let Invocation::Run(options) = invocation else {
             panic!("expected run invocation");
         };
-        assert!(!options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::Force);
         assert_eq!(options.sources, vec![PathBuf::from("-n")]);
         assert_eq!(options.dest, Some(PathBuf::from("b")));
     }
@@ -356,27 +379,50 @@ mod tests {
     }
 
     #[test]
-    fn last_force_or_no_clobber_wins() {
+    fn last_overwrite_flag_wins() {
         let Invocation::Run(options) = parse_args(&["-n", "-f", "a", "b"]).unwrap() else {
             panic!("expected run invocation");
         };
-        assert!(!options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::Force);
 
         let Invocation::Run(options) = parse_args(&["-f", "-n", "a", "b"]).unwrap() else {
             panic!("expected run invocation");
         };
-        assert!(options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::NoClobber);
+
+        let Invocation::Run(options) = parse_args(&["-n", "-i", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(options.overwrite, Overwrite::Interactive);
+
+        let Invocation::Run(options) = parse_args(&["-i", "-f", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(options.overwrite, Overwrite::Force);
 
         let Invocation::Run(options) = parse_args(&["--no-clobber", "--force", "a", "b"]).unwrap()
         else {
             panic!("expected run invocation");
         };
-        assert!(!options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::Force);
 
-        let Invocation::Run(options) = parse_args(&["--force", "--no-clobber", "a", "b"]).unwrap()
+        let Invocation::Run(options) = parse_args(&["--force", "--interactive", "a", "b"]).unwrap()
         else {
             panic!("expected run invocation");
         };
-        assert!(options.no_clobber);
+        assert_eq!(options.overwrite, Overwrite::Interactive);
+    }
+
+    #[test]
+    fn parses_update() {
+        let Invocation::Run(options) = parse_args(&["-u", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert!(options.update);
+
+        let Invocation::Run(options) = parse_args(&["--update", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert!(options.update);
     }
 }

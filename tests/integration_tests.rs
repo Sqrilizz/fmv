@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 struct TestDir {
@@ -47,6 +47,35 @@ fn run(args: &[&str], cwd: &Path) -> Output {
         .current_dir(cwd)
         .output()
         .expect("failed to execute fmv")
+}
+
+fn run_with_input(args: &[&str], cwd: &Path, input: &[u8]) -> Output {
+    let binary = env!("CARGO_BIN_EXE_fmv");
+    let mut child = Command::new(binary)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn fmv");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input)
+        .expect("failed to write stdin");
+    child.wait_with_output().expect("failed to wait for fmv")
+}
+
+fn set_mtime(path: &Path, seconds: u64) {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
 }
 
 fn json_events(output: &Output) -> Vec<serde_json::Value> {
@@ -167,6 +196,19 @@ fn dry_run_respects_no_clobber() {
 }
 
 #[test]
+fn dry_run_interactive_does_not_prompt() {
+    let dir = TestDir::new("dry_run_interactive");
+    dir.file("a.txt", b"a");
+
+    let output = run(&["--dry-run", "-i", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("would move"));
+    assert!(output.stderr.is_empty());
+    assert!(dir.path.join("a.txt").exists());
+    assert!(!dir.path.join("b.txt").exists());
+}
+
+#[test]
 fn no_clobber_keeps_existing_destination() {
     let dir = TestDir::new("no_clobber");
     dir.file("a.txt", b"source");
@@ -176,6 +218,81 @@ fn no_clobber_keeps_existing_destination() {
     assert!(output.status.success());
     assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
     assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+}
+
+#[test]
+fn update_moves_only_newer_sources() {
+    let dir = TestDir::new("update");
+    let source = dir.file("a.txt", b"new");
+    let destination = dir.file("b.txt", b"old");
+    set_mtime(&source, 1_600_000_000);
+    set_mtime(&destination, 1_700_000_000);
+
+    let output = run(&["-u", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    assert_eq!(fs::read(&destination).unwrap(), b"old");
+
+    set_mtime(&source, 1_800_000_000);
+    let output = run(&["-u", "a.txt", "b.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+
+    let source = dir.file("c.txt", b"same");
+    let destination = dir.file("d.txt", b"keep");
+    set_mtime(&source, 1_700_000_000);
+    set_mtime(&destination, 1_700_000_000);
+    let output = run(&["-u", "c.txt", "d.txt"], &dir.path);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&source).unwrap(), b"same");
+    assert_eq!(fs::read(&destination).unwrap(), b"keep");
+}
+
+#[test]
+fn interactive_declines_overwrite() {
+    let dir = TestDir::new("interactive_no");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run_with_input(&["--json", "-i", "a.txt", "b.txt"], &dir.path, b"n\n");
+    assert!(!output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events[0]["reason"], "declined");
+    assert_eq!(events.last().unwrap()["declined"], 1);
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("overwrite 'b.txt'"), "{stderr}");
+}
+
+#[test]
+fn interactive_accepts_overwrite() {
+    let dir = TestDir::new("interactive_yes");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run_with_input(&["-i", "a.txt", "b.txt"], &dir.path, b"y\n");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!dir.path.join("a.txt").exists());
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"source");
+}
+
+#[test]
+fn update_skips_without_prompting_interactive() {
+    let dir = TestDir::new("update_interactive");
+    let source = dir.file("a.txt", b"source");
+    let destination = dir.file("b.txt", b"destination");
+    set_mtime(&source, 1_600_000_000);
+    set_mtime(&destination, 1_700_000_000);
+
+    let output = run_with_input(&["-u", "-i", "a.txt", "b.txt"], &dir.path, b"y\n");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert_eq!(fs::read(&destination).unwrap(), b"destination");
 }
 
 #[test]
@@ -210,6 +327,68 @@ fn rejects_moving_directory_into_itself() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("subdirectory of itself"));
+}
+
+#[test]
+fn update_skips_newer_destination_across_devices() {
+    let dir = TestDir::new("cross_update");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("update_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+    let source = dir.file("source.bin", b"source");
+    fs::write(&target, b"destination").unwrap();
+    set_mtime(&source, 1_600_000_000);
+    set_mtime(&target, 1_700_000_000);
+
+    let output = run(
+        &["-u", source.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"destination");
+
+    fs::remove_file(target).unwrap();
+}
+
+#[test]
+fn interactive_declines_cross_device_overwrite() {
+    let dir = TestDir::new("cross_interactive");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("interactive_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+    let source = dir.file("source.bin", b"source");
+    fs::write(&target, b"destination").unwrap();
+
+    let output = run_with_input(
+        &[
+            "--json",
+            "-i",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+        b"n\n",
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events[0]["reason"], "declined");
+    assert_eq!(events.last().unwrap()["declined"], 1);
+    assert!(source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"destination");
+
+    fs::remove_file(target).unwrap();
 }
 
 #[test]

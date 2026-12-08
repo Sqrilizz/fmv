@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use crate::cli::Options;
+use crate::cli::{Options, Overwrite};
 use crate::copy::{self, CopyOutcome};
 use crate::fsops::{self, RenameOutcome};
 
@@ -54,6 +54,7 @@ struct Plan {
 struct Stats {
     moved: usize,
     skipped: usize,
+    declined: usize,
 }
 
 pub fn run(options: &Options) -> ExitCode {
@@ -69,7 +70,8 @@ pub fn run(options: &Options) -> ExitCode {
                 "event": "summary",
                 "moved": stats.moved,
                 "skipped": stats.skipped,
-                "failed": errors.len(),
+                "declined": stats.declined,
+                "failed": errors.len() + stats.declined,
                 "dry_run": options.dry_run,
             })
         );
@@ -79,7 +81,7 @@ pub fn run(options: &Options) -> ExitCode {
         }
     }
 
-    if errors.is_empty() {
+    if errors.is_empty() && stats.declined == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -103,8 +105,8 @@ fn execute(options: &Options) -> (Vec<String>, Stats) {
             Ok(true) => attempts.push((index, Ok(RenameOutcome::Renamed))),
             Ok(false) => {
                 if is_same_file(item) {
-                    if options.no_clobber {
-                        report_skipped(options, item, &mut stats, false);
+                    if options.overwrite == Overwrite::NoClobber {
+                        report_skipped(options, item, &mut stats, false, "exists");
                     } else {
                         errors.push(format!(
                             "'{}' and '{}' are the same file",
@@ -114,14 +116,35 @@ fn execute(options: &Options) -> (Vec<String>, Stats) {
                     }
                     continue;
                 }
-                if options.no_clobber {
-                    attempts.push((index, Ok(RenameOutcome::Skipped)));
-                } else {
-                    attempts.push((
-                        index,
-                        fsops::rename_entry(&item.source, &item.destination, false),
-                    ));
+
+                match validate_item(item, options, true) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report_skipped(options, item, &mut stats, false, "exists");
+                        continue;
+                    }
+                    Err(error) => {
+                        errors.push(error);
+                        continue;
+                    }
                 }
+
+                if options.update && update_says_skip(item) {
+                    report_skipped(options, item, &mut stats, false, "not newer");
+                    continue;
+                }
+                if options.overwrite == Overwrite::Interactive
+                    && !confirm_overwrite(&item.destination)
+                {
+                    stats.declined += 1;
+                    report_skipped(options, item, &mut stats, false, "declined");
+                    continue;
+                }
+
+                attempts.push((
+                    index,
+                    fsops::rename_entry(&item.source, &item.destination, false),
+                ));
             }
             Err(error) => attempts.push((index, Err(error))),
         }
@@ -135,7 +158,7 @@ fn execute(options: &Options) -> (Vec<String>, Stats) {
                 report_moved(options, item, &mut stats, "rename", false);
             }
             Ok(RenameOutcome::Skipped) => {
-                report_skipped(options, item, &mut stats, false);
+                report_skipped(options, item, &mut stats, false, "exists");
             }
             Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
                 cross_items.push(index);
@@ -175,13 +198,17 @@ fn execute_dry_run(options: &Options) -> (Vec<String>, Stats) {
 
         match validate_item(item, options, true) {
             Ok(true) => {
+                if options.update && update_says_skip(item) {
+                    report_skipped(options, item, &mut stats, true, "not newer");
+                    continue;
+                }
                 let mode = match destination_device(&item.destination) {
                     Some(device) if device == source_meta.dev() => "rename",
                     _ => "copy",
                 };
                 report_moved(options, item, &mut stats, mode, true);
             }
-            Ok(false) => report_skipped(options, item, &mut stats, true),
+            Ok(false) => report_skipped(options, item, &mut stats, true, "exists"),
             Err(error) => errors.push(error),
         }
     }
@@ -231,7 +258,13 @@ fn report_moved(options: &Options, item: &MoveItem, stats: &mut Stats, mode: &st
     }
 }
 
-fn report_skipped(options: &Options, item: &MoveItem, stats: &mut Stats, dry_run: bool) {
+fn report_skipped(
+    options: &Options,
+    item: &MoveItem,
+    stats: &mut Stats,
+    dry_run: bool,
+    reason: &str,
+) {
     stats.skipped += 1;
     let event = if dry_run { "would_skip" } else { "skipped" };
 
@@ -242,12 +275,12 @@ fn report_skipped(options: &Options, item: &MoveItem, stats: &mut Stats, dry_run
                 "event": event,
                 "source": item.source.to_string_lossy(),
                 "destination": item.destination.to_string_lossy(),
-                "reason": "exists",
+                "reason": reason,
             })
         );
     } else if dry_run {
         println!(
-            "would skip '{}' -> '{}'",
+            "would skip '{}' -> '{}' ({reason})",
             item.source.display(),
             item.destination.display()
         );
@@ -262,6 +295,40 @@ fn is_same_file(item: &MoveItem) -> bool {
         return false;
     };
     source_meta.dev() == destination_meta.dev() && source_meta.ino() == destination_meta.ino()
+}
+
+fn destination_exists(item: &MoveItem) -> bool {
+    fs::symlink_metadata(&item.destination).is_ok()
+}
+
+fn update_says_skip(item: &MoveItem) -> bool {
+    let Ok(source_meta) = fs::symlink_metadata(&item.source) else {
+        return false;
+    };
+    if source_meta.is_dir() {
+        return false;
+    }
+    let Ok(destination_meta) = fs::symlink_metadata(&item.destination) else {
+        return false;
+    };
+    if destination_meta.is_dir() {
+        return false;
+    }
+
+    let source_time = (source_meta.mtime(), source_meta.mtime_nsec());
+    let destination_time = (destination_meta.mtime(), destination_meta.mtime_nsec());
+    source_time <= destination_time
+}
+
+fn confirm_overwrite(destination: &Path) -> bool {
+    eprint!("fmv: overwrite '{}'? ", destination.display());
+    let _ = io::stderr().flush();
+
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => answer.trim_start().starts_with(['y', 'Y']),
+    }
 }
 
 fn resolve_items(options: &Options) -> (Vec<MoveItem>, Vec<String>) {
@@ -360,7 +427,7 @@ fn validate_item(item: &MoveItem, options: &Options, dry_run: bool) -> Result<bo
                 item.destination.display()
             ));
         }
-        if options.no_clobber {
+        if options.overwrite == Overwrite::NoClobber {
             return Ok(false);
         }
         if destination_meta.is_dir() && !source_meta.is_dir() {
@@ -506,9 +573,31 @@ fn move_across_filesystems(
 
     for (top, &index) in cross_items.iter().enumerate() {
         let item = &items[index];
-        match validate_item(item, options, false) {
-            Ok(true) => ready[top] = true,
-            Ok(false) => report_skipped(options, item, stats, false),
+        match validate_item(item, options, true) {
+            Ok(true) => {
+                if options.update && update_says_skip(item) {
+                    report_skipped(options, item, stats, false, "not newer");
+                    continue;
+                }
+                if options.overwrite == Overwrite::Interactive
+                    && destination_exists(item)
+                    && !confirm_overwrite(&item.destination)
+                {
+                    stats.declined += 1;
+                    report_skipped(options, item, stats, false, "declined");
+                    continue;
+                }
+
+                match validate_item(item, options, false) {
+                    Ok(true) => ready[top] = true,
+                    Ok(false) => report_skipped(options, item, stats, false, "exists"),
+                    Err(error) => {
+                        failed[top] = true;
+                        errors.push(error);
+                    }
+                }
+            }
+            Ok(false) => report_skipped(options, item, stats, false, "exists"),
             Err(error) => {
                 failed[top] = true;
                 errors.push(error);
@@ -539,7 +628,7 @@ fn move_across_filesystems(
     for job in plan.files {
         // Under --no-clobber the first destination may be a pre-existing file,
         // so linking siblings to it could bind them to the wrong content.
-        if job.hardlink_to.is_some() && !options.no_clobber {
+        if job.hardlink_to.is_some() && options.overwrite == Overwrite::Force && !options.update {
             hardlinks.push(job);
         } else {
             regular.push(job);
@@ -636,12 +725,16 @@ fn copy_file_job(
     chunk_threads: usize,
 ) -> Result<usize, (usize, String)> {
     let outcome = if job.symlink {
-        copy::copy_symlink(&job.source, &job.destination, options.no_clobber)
+        copy::copy_symlink(
+            &job.source,
+            &job.destination,
+            options.overwrite == Overwrite::NoClobber,
+        )
     } else {
         copy::copy_file(
             &job.source,
             &job.destination,
-            options.no_clobber,
+            options.overwrite == Overwrite::NoClobber,
             chunk_threads,
         )
     };
@@ -928,7 +1021,8 @@ mod tests {
 
     fn options(sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Options {
         Options {
-            no_clobber: false,
+            overwrite: Overwrite::Force,
+            update: false,
             verbose: false,
             json: false,
             dry_run: false,
@@ -1002,7 +1096,7 @@ mod tests {
         fs::write(&destination, b"dest").unwrap();
 
         let mut options = options(vec![source.clone()], Some(destination.clone()));
-        options.no_clobber = true;
+        options.overwrite = Overwrite::NoClobber;
         assert!(execute(&options).0.is_empty());
         assert_eq!(fs::read(&source).unwrap(), b"source");
         assert_eq!(fs::read(&destination).unwrap(), b"dest");
@@ -1037,7 +1131,7 @@ mod tests {
         fs::hard_link(&source, &destination).unwrap();
 
         let mut options = options(vec![source.clone()], Some(destination.clone()));
-        options.no_clobber = true;
+        options.overwrite = Overwrite::NoClobber;
         assert!(execute(&options).0.is_empty());
         assert!(source.exists());
         assert!(destination.exists());
