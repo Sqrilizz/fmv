@@ -38,6 +38,12 @@ tree moves, with parity on same-filesystem renames.
 
 ## Installation
 
+From crates.io:
+
+```bash
+cargo install fmv-rs
+```
+
 From source:
 
 ```bash
