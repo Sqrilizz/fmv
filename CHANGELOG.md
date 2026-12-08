@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
 - `-i`/`--interactive` prompts before overwriting and exits with status 1 when
@@ -15,6 +17,12 @@ All notable changes to this project are documented here. The format follows
 - `--json` skip events now include `not newer` and `declined` reasons.
 - Hard links inside a cross-filesystem moved tree are recreated with `link(2)`
   instead of being copied as independent files.
+- Shell completion generation for bash, zsh, and fish.
+- A `fmv(1)` man page, installed by the AUR package and shipped in releases.
+- A GNU `mv` differential test suite covering same-device and cross-device
+  moves, update/interactive modes, symlinks, and hard links.
+- A nightly AddressSanitizer/LeakSanitizer CI job that performs a real
+  cross-device tree move.
 
 ## [0.2.0] - 2026-12-07
 

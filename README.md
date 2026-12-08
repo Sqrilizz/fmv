@@ -48,9 +48,9 @@ Prebuilt static and dynamically linked x86_64 Linux binaries are attached to
 GitHub Releases:
 
 ```bash
-curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.2.0-x86_64-linux-musl.tar.gz
-tar -xzf fmv-v0.2.0-x86_64-linux-musl.tar.gz
-install -m 755 fmv-v0.2.0-x86_64-linux-musl/fmv ~/.local/bin/
+curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.3.0-x86_64-linux-musl.tar.gz
+tar -xzf fmv-v0.3.0-x86_64-linux-musl.tar.gz
+install -m 755 fmv-v0.3.0-x86_64-linux-musl/fmv ~/.local/bin/
 ```
 
 Arch Linux packaging lives in [`packaging/aur`](packaging/aur).
@@ -84,6 +84,8 @@ fmv [OPTION]... -t DIRECTORY SOURCE...
 -t, --target-directory=DIR  move all SOURCE arguments into DIR
 -T, --no-target-directory   treat DEST as a normal file
 -j, --threads=N             worker threads (default: available CPUs, max 8)
+    --generate-completions=SHELL
+                            print shell completions (bash, zsh, fish)
 -h, --help                  display help
 -V, --version               output version
 ```
