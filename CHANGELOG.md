@@ -13,6 +13,15 @@ All notable changes to this project are documented here. The format follows
   `fmv-core` remains in this workspace and `fcp` depends on the published
   crate.
 
+## [0.4.2] - 2026-12-16
+
+### Changed
+
+- Updated dependencies and repository metadata for the `f-toolbox`
+  organization.
+- `fmv-core` 0.1.1 updates its published repository metadata alongside the
+  workspace dependency refresh.
+
 ## [0.4.1] - 2026-12-16
 
 ### Added

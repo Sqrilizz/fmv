@@ -70,9 +70,9 @@ Prebuilt static and dynamically linked x86_64 Linux binaries are attached to
 GitHub Releases:
 
 ```bash
-curl -LO https://github.com/f-toolbox/fmv/releases/latest/download/fmv-v0.4.1-x86_64-linux-musl.tar.gz
-tar -xzf fmv-v0.4.1-x86_64-linux-musl.tar.gz
-install -m 755 fmv-v0.4.1-x86_64-linux-musl/fmv ~/.local/bin/
+curl -LO https://github.com/f-toolbox/fmv/releases/latest/download/fmv-v0.4.2-x86_64-linux-musl.tar.gz
+tar -xzf fmv-v0.4.2-x86_64-linux-musl.tar.gz
+install -m 755 fmv-v0.4.2-x86_64-linux-musl/fmv ~/.local/bin/
 ```
 
 Arch Linux:
