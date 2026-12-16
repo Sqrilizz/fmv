@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use crate::cli::Preserve;
 use crate::fsops::{self, RenameOutcome};
+use crate::types::Preserve;
 
 const CHUNK_MIN_SIZE: u64 = 64 * 1024 * 1024;
 const CHUNK_ALIGN: u64 = 1024 * 1024;

@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,9 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use crate::cli::{BackupControl, BackupOptions, Options, Overwrite};
-use crate::copy::{self, CopyOutcome};
-use crate::fsops::{self, RenameOutcome};
+use fmv_core::backup::create_backup;
+use fmv_core::copy::{self, CopyOutcome};
+use fmv_core::fsops::{self, RenameOutcome};
+
+use crate::cli::{Options, Overwrite};
 
 struct MoveItem {
     source: PathBuf,
@@ -315,107 +315,6 @@ fn destination_exists(item: &MoveItem) -> bool {
     fs::symlink_metadata(&item.destination).is_ok()
 }
 
-fn backup_parent(destination: &Path) -> &Path {
-    match destination.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-fn numbered_backup_name(base: &[u8], number: u64) -> Vec<u8> {
-    let mut name = base.to_vec();
-    name.extend_from_slice(format!(".~{number}~").as_bytes());
-    name
-}
-
-fn highest_numbered_backup(parent: &Path, base: &[u8]) -> io::Result<u64> {
-    let mut highest = 0;
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let bytes = name.as_bytes();
-        if !bytes.starts_with(base) || bytes.len() <= base.len() + 3 {
-            continue;
-        }
-        let rest = &bytes[base.len()..];
-        if !rest.starts_with(b".~") || !rest.ends_with(b"~") {
-            continue;
-        }
-        let digits = &rest[2..rest.len() - 1];
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-            continue;
-        }
-        if let Ok(text) = std::str::from_utf8(digits)
-            && let Ok(number) = text.parse::<u64>()
-        {
-            highest = highest.max(number);
-        }
-    }
-    Ok(highest)
-}
-
-fn simple_backup_path(destination: &Path, backup: &BackupOptions) -> io::Result<PathBuf> {
-    let Some(file_name) = destination.file_name() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination has no file name",
-        ));
-    };
-    let mut name = file_name.as_bytes().to_vec();
-    name.extend_from_slice(backup.suffix.as_bytes());
-    let path = backup_parent(destination).join(OsString::from_vec(name));
-    if path == destination {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "backup suffix produces the same file name",
-        ));
-    }
-    Ok(path)
-}
-
-fn numbered_backup_path(destination: &Path) -> io::Result<PathBuf> {
-    let Some(file_name) = destination.file_name() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination has no file name",
-        ));
-    };
-    let base = file_name.as_bytes();
-    let parent = backup_parent(destination);
-    let next = highest_numbered_backup(parent, base)?
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("too many numbered backups"))?;
-    Ok(parent.join(OsString::from_vec(numbered_backup_name(base, next))))
-}
-
-fn create_backup(destination: &Path, backup: &BackupOptions) -> io::Result<()> {
-    let numbered = match backup.control {
-        BackupControl::Simple => false,
-        BackupControl::Numbered => true,
-        BackupControl::Existing => {
-            let file_name = destination.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
-            })?;
-            highest_numbered_backup(backup_parent(destination), file_name.as_bytes())? > 0
-        }
-        BackupControl::None => return Ok(()),
-    };
-
-    if !numbered {
-        let path = simple_backup_path(destination, backup)?;
-        fsops::rename_entry(destination, &path, false)?;
-        return Ok(());
-    }
-
-    for _ in 0..1024 {
-        let path = numbered_backup_path(destination)?;
-        if fsops::try_rename_noreplace(destination, &path)? {
-            return Ok(());
-        }
-    }
-    Err(io::Error::other("cannot allocate numbered backup name"))
-}
-
 fn update_says_skip(item: &MoveItem) -> bool {
     let Ok(source_meta) = fs::symlink_metadata(&item.source) else {
         return false;
@@ -607,18 +506,34 @@ fn validate_item(item: &MoveItem, options: &Options, dry_run: bool) -> Result<bo
     Ok(true)
 }
 
+fn canonical_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = if path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        path.to_path_buf()
+    };
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&current) {
+            return Some(canonical);
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            Some(_) if current != Path::new(".") => current = PathBuf::from("."),
+            _ => return None,
+        }
+    }
+}
+
 fn destination_inside_source(source_meta: &Metadata, destination: &Path) -> bool {
     let Some(parent) = destination.parent() else {
         return false;
     };
-    let mut current = if parent.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        parent.to_path_buf()
+    let Some(mut current) = canonical_existing_ancestor(parent) else {
+        return false;
     };
 
     loop {
-        if let Ok(meta) = fs::symlink_metadata(&current) {
+        if let Ok(meta) = fs::metadata(&current) {
             if meta.dev() == source_meta.dev() && meta.ino() == source_meta.ino() {
                 return true;
             }
@@ -626,12 +541,6 @@ fn destination_inside_source(source_meta: &Metadata, destination: &Path) -> bool
             return false;
         }
         match current.parent() {
-            Some(parent) if parent.as_os_str().is_empty() => {
-                if let Ok(meta) = fs::symlink_metadata(".") {
-                    return meta.dev() == source_meta.dev() && meta.ino() == source_meta.ino();
-                }
-                return false;
-            }
             Some(parent) => current = parent.to_path_buf(),
             None => return false,
         }
@@ -825,7 +734,7 @@ fn move_across_filesystems(
     errors.extend(plan.errors);
 
     for (top, &index) in cross_items.iter().enumerate() {
-        if !failed[top] {
+        if ready[top] && !failed[top] {
             report_moved(options, &items[index], stats, "copy", false);
         }
     }

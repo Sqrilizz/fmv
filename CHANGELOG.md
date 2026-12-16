@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions use
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-16
+
+### Added
+
+- `fcp` (`fcp-rs` 0.1.0), a fast multi-threaded recursive copier built on the
+  shared `fmv-core` engine, with `-r/-R`, `-a`, `-p`/`--preserve`, backups,
+  JSON events, dry runs, completions, and a man page.
+- `fmv-core` (`0.1.0`) workspace crate containing the copy, metadata, xattr,
+  backup, and worker-pool engine shared by `fmv` and `fcp`.
+- `bench/bench-copy.sh` for reproducible `cp` vs `fcp` benchmarks.
+
+### Fixed
+
+- Cross-filesystem `fmv` skips caused by `-n`, `-u`, or a declined `-i`
+  prompt no longer emit a spurious `moved` event or increment `moved`.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

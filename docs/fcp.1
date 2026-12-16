@@ -1,0 +1,154 @@
+.TH FCP 1 "2026-12-16" "fcp" "User Commands"
+.SH NAME
+fcp \- fast, multi-threaded file copier for Linux
+.SH SYNOPSIS
+.B fcp
+[\fIOPTION\fR]... \fISOURCE\fR... \fIDEST\fR
+.br
+.B fcp
+[\fIOPTION\fR]... \fB\-t\fR \fIDIRECTORY\fR \fISOURCE\fR...
+.SH DESCRIPTION
+.B fcp
+copies files, directories, and symbolic links. Independent files are copied
+by a worker pool, and a single large file is split into chunks copied across
+several threads. Overwriting an existing destination goes through a temporary
+file in the destination directory followed by an atomic rename.
+.PP
+Mode, owner (when running as root), timestamps, extended attributes, POSIX
+ACLs, SELinux labels where permitted, symbolic links, sparse file holes, and
+hard links inside a copied tree are preserved by default. With
+.BR \-\-backup ,
+an existing destination is renamed aside before being replaced.
+.SH OPTIONS
+.TP
+.BR \-r ", " \-R ", " \-\-recursive
+Copy directories recursively.
+.TP
+.BR \-a ", " \-\-archive
+Same as
+.BR \-r " " \-\-preserve=all .
+.TP
+.BR \-f ", " \-\-force
+Do not prompt before overwriting. This is the default.
+.TP
+.BR \-i ", " \-\-interactive
+Prompt before overwriting. A declined overwrite exits with status 1.
+.TP
+.BR \-n ", " \-\-no\-clobber
+Do not overwrite an existing destination.
+.TP
+.BR \-u ", " \-\-update
+Copy only when the source is strictly newer than an existing non-directory
+destination.
+.TP
+.BR \-p ", " \-\-preserve [=\fIATTR_LIST\fR]
+Preserve attributes on copies. Without a list, all attributes are preserved.
+Attributes are
+.BR mode ,
+.BR ownership ,
+.BR timestamps ,
+.BR links ,
+.BR xattr ,
+.BR context ,
+and
+.BR all .
+.TP
+.BR \-b ", " \-\-backup [=\fICONTROL\fR]
+Back up each existing destination before replacing it. \fICONTROL\fR is one of
+.BR none / off ,
+.BR simple / never ,
+.BR existing / nil
+(the default), or
+.BR numbered / t .
+Cannot be combined with
+.BR \-n .
+.TP
+.BR \-S ", " \-\-suffix =\fISUFFIX\fR
+Use \fISUFFIX\fR for simple backup names instead of the default `~'.
+.TP
+.BR \-v ", " \-\-verbose
+Print each successful operation.
+.TP
+.B \-\-json
+Write one JSON object per line to stdout. Event types are
+.BR copied ,
+.BR skipped ,
+.BR error ,
+and
+.BR summary .
+Skip reasons are
+.BR exists ,
+.BR "not newer" ,
+and
+.BR declined .
+.TP
+.B \-\-dry\-run
+Validate operands and report planned actions without modifying the filesystem.
+Reports one event per operand; it does not recurse into directories.
+.TP
+.BR \-t ", " \-\-target\-directory =\fIDIR\fR
+Copy all sources into \fIDIR\fR.
+.TP
+.BR \-T ", " \-\-no\-target\-directory
+Treat the destination as a normal file, even if it is a directory.
+.TP
+.BR \-j ", " \-\-threads =\fIN\fR
+Use \fIN\fR worker threads. The default is the number of available CPUs, capped
+at 8.
+.TP
+.B \-\-generate\-completions =\fISHELL\fR
+Print shell completions for
+.BR bash ,
+.BR zsh ,
+or
+.BR fish .
+.TP
+.BR \-h ", " \-\-help
+Display help and exit.
+.TP
+.BR \-V ", " \-\-version
+Display version information and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Every operand was copied, or was intentionally skipped by
+.BR \-n " or " \-u .
+.TP
+.B 1
+At least one operand failed, or an interactive overwrite was declined.
+.SH EXAMPLES
+.TP
+.B fcp build/*.o /tmp/objects/
+Copy object files into a directory in parallel.
+.TP
+.B fcp \-a project/ /mnt/backup/
+Archive-copy a directory tree recursively.
+.TP
+.B fcp \-rn build/ /tmp/latest/
+Recursively copy without overwriting existing files.
+.TP
+.B fcp \-\-json \-t /tmp/objects build/*.o
+Emit machine-readable events for a directory-target copy.
+.SH ENVIRONMENT
+.TP
+.B VERSION_CONTROL
+Default backup control when
+.B \-\-backup
+is given without an argument.
+.TP
+.B SIMPLE_BACKUP_SUFFIX
+Default suffix for simple backup names.
+.SH NOTES
+A fresh destination is written directly; overwriting an existing destination
+goes through a temporary file in the destination directory followed by an
+atomic rename. Destination symlinks and hard links are replaced instead of
+being written through. Hard-link preservation is disabled under
+.BR \-n ,
+.BR \-i ,
+and
+.BR \-u .
+.SH SEE ALSO
+.BR cp (1),
+.BR fmv (1),
+.BR copy_file_range (2),
+.BR renameat2 (2)

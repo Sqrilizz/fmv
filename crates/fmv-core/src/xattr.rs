@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use crate::cli::Preserve;
+use crate::types::Preserve;
 
 const SECURITY_SELINUX: &[u8] = b"security.selinux";
 

@@ -1,78 +1,11 @@
-use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
 use std::path::PathBuf;
+
+pub use fmv_core::types::{BackupControl, BackupOptions, Overwrite, Preserve};
+use fmv_core::types::{parse_backup_control, parse_preserve};
 
 pub const MAX_THREADS: usize = 256;
 pub const DEFAULT_MAX_THREADS: usize = 8;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Overwrite {
-    Force,
-    NoClobber,
-    Interactive,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BackupControl {
-    None,
-    Simple,
-    Existing,
-    Numbered,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BackupOptions {
-    pub control: BackupControl,
-    pub suffix: OsString,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Preserve {
-    pub mode: bool,
-    pub ownership: bool,
-    pub timestamps: bool,
-    pub links: bool,
-    pub xattrs: bool,
-    pub context: bool,
-}
-
-impl Preserve {
-    pub const fn all() -> Self {
-        Self {
-            mode: true,
-            ownership: true,
-            timestamps: true,
-            links: true,
-            xattrs: true,
-            context: true,
-        }
-    }
-
-    pub const fn none() -> Self {
-        Self {
-            mode: false,
-            ownership: false,
-            timestamps: false,
-            links: false,
-            xattrs: false,
-            context: false,
-        }
-    }
-
-    fn add(&mut self, attribute: &str) -> bool {
-        match attribute {
-            "mode" => self.mode = true,
-            "ownership" => self.ownership = true,
-            "timestamps" => self.timestamps = true,
-            "links" => self.links = true,
-            "xattr" => self.xattrs = true,
-            "context" => self.context = true,
-            "all" => *self = Self::all(),
-            _ => return false,
-        }
-        true
-    }
-}
 
 pub struct Options {
     pub overwrite: Overwrite,
@@ -131,29 +64,6 @@ fn take_value(
             .next()
             .ok_or_else(|| format!("option {flag} requires a value")),
     }
-}
-
-fn parse_backup_control(value: &str) -> Result<BackupControl, String> {
-    match value {
-        "none" | "off" => Ok(BackupControl::None),
-        "simple" | "never" => Ok(BackupControl::Simple),
-        "existing" | "nil" => Ok(BackupControl::Existing),
-        "numbered" | "t" => Ok(BackupControl::Numbered),
-        other => Err(format!("invalid argument '{other}' for 'backup type'")),
-    }
-}
-
-fn parse_preserve(value: &str) -> Result<Preserve, String> {
-    if value.is_empty() {
-        return Err("--preserve requires a non-empty attribute list".to_string());
-    }
-    let mut preserve = Preserve::none();
-    for attribute in value.split(',') {
-        if !preserve.add(attribute) {
-            return Err(format!("invalid attribute '{attribute}'"));
-        }
-    }
-    Ok(preserve)
 }
 
 fn parse_long(
@@ -380,35 +290,11 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
         return Err("cannot combine --backup with --no-clobber (-n)".to_string());
     }
 
-    let backup = if state.backup_requested {
-        let control = match state.backup_control {
-            Some(control) => control,
-            None => match std::env::var_os("VERSION_CONTROL") {
-                Some(value) => {
-                    let value = value
-                        .to_str()
-                        .ok_or_else(|| "invalid VERSION_CONTROL value".to_string())?;
-                    parse_backup_control(value)?
-                }
-                None => BackupControl::Existing,
-            },
-        };
-        match control {
-            BackupControl::None => None,
-            control => {
-                let mut suffix = state
-                    .suffix
-                    .or_else(|| std::env::var_os("SIMPLE_BACKUP_SUFFIX"))
-                    .unwrap_or_else(|| OsStr::from_bytes(b"~").to_os_string());
-                if suffix.is_empty() {
-                    suffix = OsStr::from_bytes(b"~").to_os_string();
-                }
-                Some(BackupOptions { control, suffix })
-            }
-        }
-    } else {
-        None
-    };
+    let backup = fmv_core::types::resolve_backup(
+        state.backup_requested,
+        state.backup_control,
+        state.suffix,
+    )?;
 
     if operands.is_empty() {
         return Err("missing file operand".to_string());

@@ -1,8 +1,5 @@
 mod cli;
-mod copy;
-mod fsops;
 mod ops;
-mod xattr;
 
 use std::process::ExitCode;
 

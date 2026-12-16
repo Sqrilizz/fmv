@@ -712,6 +712,94 @@ fn directory_then_file_destination_conflict_across_devices() {
 }
 
 #[test]
+fn json_reports_single_skip_event_for_cross_device_no_clobber_and_update() {
+    let dir = TestDir::new("cross_json_skip");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let id = std::process::id();
+    let target = target_root.join(format!("json_skip_{id}"));
+    let _ = fs::remove_file(&target);
+    fs::write(&target, b"destination").unwrap();
+    let source = dir.file("source.bin", b"source");
+    set_mtime(&source, 1_600_000_000);
+    set_mtime(&target, 1_700_000_000);
+
+    let output = run(
+        &[
+            "--json",
+            "-n",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events[1]["event"], "summary");
+    assert_eq!(events[1]["moved"], 0);
+    assert_eq!(events[1]["skipped"], 1);
+
+    let output = run(
+        &[
+            "--json",
+            "-u",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events[0]["reason"], "not newer");
+    assert_eq!(events[1]["moved"], 0);
+    assert_eq!(events[1]["skipped"], 1);
+    assert!(source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"destination");
+    fs::remove_file(target).unwrap();
+}
+
+#[test]
+fn json_reports_single_declined_event_for_cross_device_interactive() {
+    let dir = TestDir::new("cross_json_declined");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let target = target_root.join(format!("json_declined_{}", std::process::id()));
+    let _ = fs::remove_file(&target);
+    fs::write(&target, b"destination").unwrap();
+    let source = dir.file("source.bin", b"source");
+
+    let output = run_with_input(
+        &[
+            "--json",
+            "-i",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+        b"n\n",
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let events = json_events(&output);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "skipped");
+    assert_eq!(events[0]["reason"], "declined");
+    assert_eq!(events[1]["moved"], 0);
+    assert_eq!(events[1]["declined"], 1);
+    assert_eq!(fs::read(&target).unwrap(), b"destination");
+    fs::remove_file(target).unwrap();
+}
+
+#[test]
 fn copies_into_read_only_directory_across_devices() {
     let dir = TestDir::new("cross_read_only");
     let target_root = cross_device_target();

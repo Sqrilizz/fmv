@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use crate::cli::Preserve;
+use crate::types::Preserve;
 use crate::xattr;
 
 pub enum RenameOutcome {

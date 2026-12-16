@@ -1,6 +1,10 @@
+[workspace]
+members = ["crates/fmv-core", "crates/fcp"]
+resolver = "3"
+
 [package]
 name = "fmv-rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast multi-threaded file mover for Linux"
@@ -14,6 +18,7 @@ name = "fmv"
 path = "src/main.rs"
 
 [dependencies]
+fmv-core = { path = "crates/fmv-core", version = "0.1.0" }
 libc = "0.2.169"
 serde_json = "1.0.139"
 

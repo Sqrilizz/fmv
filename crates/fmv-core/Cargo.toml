@@ -1,0 +1,14 @@
+[package]
+name = "fmv-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Shared copy engine for fmv and fcp"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Sqrilizz/fmv"
+keywords = ["copy", "move", "filesystem", "engine"]
+categories = ["command-line-utilities", "filesystem"]
+
+[dependencies]
+libc = "0.2.169"

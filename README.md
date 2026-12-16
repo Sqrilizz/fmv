@@ -7,6 +7,19 @@ Fast, multi-threaded replacement for `mv` on Linux.
 Benchmarked against GNU coreutils 9.12: about 2x faster on cross-filesystem
 tree moves, with parity on same-filesystem renames.
 
+## Workspace
+
+This repository is a Cargo workspace with a shared engine:
+
+- `fmv-rs` (`fmv`) — this fast multi-threaded mover.
+- [`fcp-rs` (`fcp`)](crates/fcp/README.md) — fast multi-threaded recursive
+  copier with the same JSON, backup, and attribute-preservation behavior.
+- [`fmv-core`](crates/fmv-core/README.md) — shared copy, metadata, backup, and
+  worker-pool engine.
+
+Install `fcp` with `cargo install fcp-rs`, or build both locally with
+`cargo build --workspace --release`.
+
 ## How it works
 
 - Same-filesystem renames go straight to `renameat2(2)` with
@@ -57,9 +70,9 @@ Prebuilt static and dynamically linked x86_64 Linux binaries are attached to
 GitHub Releases:
 
 ```bash
-curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.4.0-x86_64-linux-musl.tar.gz
-tar -xzf fmv-v0.4.0-x86_64-linux-musl.tar.gz
-install -m 755 fmv-v0.4.0-x86_64-linux-musl/fmv ~/.local/bin/
+curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.4.1-x86_64-linux-musl.tar.gz
+tar -xzf fmv-v0.4.1-x86_64-linux-musl.tar.gz
+install -m 755 fmv-v0.4.1-x86_64-linux-musl/fmv ~/.local/bin/
 ```
 
 Arch Linux:
