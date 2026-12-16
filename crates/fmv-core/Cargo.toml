@@ -11,4 +11,4 @@ keywords = ["copy", "move", "filesystem", "engine"]
 categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
-libc = "0.2.169"
+libc = "0.2.191"

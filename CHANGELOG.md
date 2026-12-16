@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   the separate [f-toolbox/fcp](https://github.com/f-toolbox/fcp) repository.
   `fmv-core` remains in this workspace and `fcp` depends on the published
   crate.
+- Tightened dependency requirements in `fmv-rs` and `fmv-core` to current
+  stable releases.
 
 ## [0.4.2] - 2026-12-16
 
