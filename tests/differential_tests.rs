@@ -162,7 +162,10 @@ fn run_tool(tool: &str, args: &[String], cwd: &Path, input: Option<&[u8]>) -> Ou
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(input).unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            if let Err(error) = stdin.write_all(input) {
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
             child.wait_with_output().unwrap()
         }
         None => command.output().unwrap(),

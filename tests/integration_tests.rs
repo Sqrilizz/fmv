@@ -64,6 +64,13 @@ fn run_with_input(args: &[&str], cwd: &Path, input: &[u8]) -> Output {
         .take()
         .unwrap()
         .write_all(input)
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
         .expect("failed to write stdin");
     child.wait_with_output().expect("failed to wait for fmv")
 }
