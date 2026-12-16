@@ -125,6 +125,20 @@ cargo build --workspace --release
 FCP=$PWD/target/release/fcp ./bench/bench-copy.sh
 ```
 
+### Stability checks
+
+`scripts/stress-copy.sh` repeatedly copies a generated tree across filesystems
+under low file-descriptor and virtual-memory limits, checking file counts,
+preserved hard links and symlinks, and leftover temporary files:
+
+```bash
+cargo build --workspace --release
+FCP=$PWD/target/release/fcp FILES=2000 CYCLES=3 ./scripts/stress-copy.sh
+```
+
+CI runs the copy and move stress loops, GNU differential suites, and a nightly
+AddressSanitizer/LeakSanitizer pass over real cross-device operations.
+
 ## Compatibility
 
 Implemented: copy of files, directories (`-r`/`-R`), and symlinks; multiple

@@ -41,6 +41,14 @@ jobs:
           DST=target/fmv-cross-test/stress \
           ./scripts/stress.sh
 
+      - name: Run the cross-device copy stress loop
+        run: |
+          FCP=target/debug/fcp \
+          FILES=300 CYCLES=2 \
+          SRC=/tmp/fcp-stress/src \
+          DST=target/fmv-cross-test/fcp-stress \
+          ./scripts/stress-copy.sh
+
       - name: Unmount the cross-device target
         if: always()
         run: sudo umount target/fmv-cross-test
