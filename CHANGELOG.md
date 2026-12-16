@@ -10,6 +10,15 @@ All notable changes to this project are documented here. The format follows
 
 - `scripts/stress.sh` for repeated cross-device tree moves under memory and
   file-descriptor limits, with temporary-file checks.
+- `-b`/`--backup[=CONTROL]` and `-S`/`--suffix` with GNU-compatible `simple`,
+  `numbered`, and `existing` backup naming, including `VERSION_CONTROL` and
+  `SIMPLE_BACKUP_SUFFIX`.
+- Extended attributes, POSIX ACLs, and SELinux labels are preserved on
+  cross-filesystem copies.
+- `--preserve[=ATTR_LIST]` to select which attributes are preserved on
+  cross-filesystem copies.
+- Differential tests for backup naming across devices and integration tests
+  for xattr, ACL, and selective-preservation behavior.
 
 ## [0.3.0] - 2026-12-08
 

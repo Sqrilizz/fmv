@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 pub const MAX_THREADS: usize = 256;
@@ -11,9 +12,73 @@ pub enum Overwrite {
     Interactive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BackupControl {
+    None,
+    Simple,
+    Existing,
+    Numbered,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BackupOptions {
+    pub control: BackupControl,
+    pub suffix: OsString,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Preserve {
+    pub mode: bool,
+    pub ownership: bool,
+    pub timestamps: bool,
+    pub links: bool,
+    pub xattrs: bool,
+    pub context: bool,
+}
+
+impl Preserve {
+    pub const fn all() -> Self {
+        Self {
+            mode: true,
+            ownership: true,
+            timestamps: true,
+            links: true,
+            xattrs: true,
+            context: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            mode: false,
+            ownership: false,
+            timestamps: false,
+            links: false,
+            xattrs: false,
+            context: false,
+        }
+    }
+
+    fn add(&mut self, attribute: &str) -> bool {
+        match attribute {
+            "mode" => self.mode = true,
+            "ownership" => self.ownership = true,
+            "timestamps" => self.timestamps = true,
+            "links" => self.links = true,
+            "xattr" => self.xattrs = true,
+            "context" => self.context = true,
+            "all" => *self = Self::all(),
+            _ => return false,
+        }
+        true
+    }
+}
+
 pub struct Options {
     pub overwrite: Overwrite,
     pub update: bool,
+    pub backup: Option<BackupOptions>,
+    pub preserve: Preserve,
     pub verbose: bool,
     pub json: bool,
     pub dry_run: bool,
@@ -68,6 +133,29 @@ fn take_value(
     }
 }
 
+fn parse_backup_control(value: &str) -> Result<BackupControl, String> {
+    match value {
+        "none" | "off" => Ok(BackupControl::None),
+        "simple" | "never" => Ok(BackupControl::Simple),
+        "existing" | "nil" => Ok(BackupControl::Existing),
+        "numbered" | "t" => Ok(BackupControl::Numbered),
+        other => Err(format!("invalid argument '{other}' for 'backup type'")),
+    }
+}
+
+fn parse_preserve(value: &str) -> Result<Preserve, String> {
+    if value.is_empty() {
+        return Err("--preserve requires a non-empty attribute list".to_string());
+    }
+    let mut preserve = Preserve::none();
+    for attribute in value.split(',') {
+        if !preserve.add(attribute) {
+            return Err(format!("invalid attribute '{attribute}'"));
+        }
+    }
+    Ok(preserve)
+}
+
 fn parse_long(
     option: &str,
     iterator: &mut impl Iterator<Item = OsString>,
@@ -81,6 +169,31 @@ fn parse_long(
     match name {
         "force" => {
             state.overwrite = Overwrite::Force;
+            Ok(None)
+        }
+        "backup" => {
+            state.backup_requested = true;
+            state.backup_control = match inline_value {
+                Some(value) => Some(parse_backup_control(value)?),
+                None => None,
+            };
+            Ok(None)
+        }
+        "suffix" => {
+            let value = match inline_value {
+                Some(value) => OsString::from(value),
+                None => iterator
+                    .next()
+                    .ok_or_else(|| "option --suffix requires a value".to_string())?,
+            };
+            state.suffix = Some(value);
+            Ok(None)
+        }
+        "preserve" => {
+            state.preserve = match inline_value {
+                Some(value) => parse_preserve(value)?,
+                None => Preserve::all(),
+            };
             Ok(None)
         }
         "no-clobber" => {
@@ -161,21 +274,27 @@ fn parse_short(
             'n' => state.overwrite = Overwrite::NoClobber,
             'i' => state.overwrite = Overwrite::Interactive,
             'u' => state.update = true,
+            'b' => {
+                state.backup_requested = true;
+                state.backup_control = None;
+            }
             'v' => state.verbose = true,
             'T' => state.no_target_dir = true,
             'h' => return Ok(Some(Invocation::Help)),
             'V' => return Ok(Some(Invocation::Version)),
-            't' | 'j' => {
+            't' | 'j' | 'S' => {
                 let inline: String = chars[index + 1..].iter().collect();
                 let inline = (!inline.is_empty()).then_some(inline.as_str());
-                let name = if flag == 't' {
-                    "--target-directory"
-                } else {
-                    "--threads"
+                let name = match flag {
+                    't' => "--target-directory",
+                    'j' => "--threads",
+                    _ => "--suffix",
                 };
                 let value = take_value(inline, iterator, name)?;
                 if flag == 't' {
                     state.target_dir = Some(PathBuf::from(value));
+                } else if flag == 'S' {
+                    state.suffix = Some(value);
                 } else {
                     let value = value
                         .to_str()
@@ -194,6 +313,10 @@ fn parse_short(
 struct ParseState {
     overwrite: Overwrite,
     update: bool,
+    backup_requested: bool,
+    backup_control: Option<BackupControl>,
+    suffix: Option<OsString>,
+    preserve: Preserve,
     verbose: bool,
     json: bool,
     dry_run: bool,
@@ -207,6 +330,10 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
     let mut state = ParseState {
         overwrite: Overwrite::Force,
         update: false,
+        backup_requested: false,
+        backup_control: None,
+        suffix: None,
+        preserve: Preserve::all(),
         verbose: false,
         json: false,
         dry_run: false,
@@ -249,6 +376,40 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
         );
     }
 
+    if state.backup_requested && state.overwrite == Overwrite::NoClobber {
+        return Err("cannot combine --backup with --no-clobber (-n)".to_string());
+    }
+
+    let backup = if state.backup_requested {
+        let control = match state.backup_control {
+            Some(control) => control,
+            None => match std::env::var_os("VERSION_CONTROL") {
+                Some(value) => {
+                    let value = value
+                        .to_str()
+                        .ok_or_else(|| "invalid VERSION_CONTROL value".to_string())?;
+                    parse_backup_control(value)?
+                }
+                None => BackupControl::Existing,
+            },
+        };
+        match control {
+            BackupControl::None => None,
+            control => {
+                let mut suffix = state
+                    .suffix
+                    .or_else(|| std::env::var_os("SIMPLE_BACKUP_SUFFIX"))
+                    .unwrap_or_else(|| OsStr::from_bytes(b"~").to_os_string());
+                if suffix.is_empty() {
+                    suffix = OsStr::from_bytes(b"~").to_os_string();
+                }
+                Some(BackupOptions { control, suffix })
+            }
+        }
+    } else {
+        None
+    };
+
     if operands.is_empty() {
         return Err("missing file operand".to_string());
     }
@@ -270,6 +431,8 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Invocation, St
     Ok(Invocation::Run(Options {
         overwrite: state.overwrite,
         update: state.update,
+        backup,
+        preserve: state.preserve,
         verbose: state.verbose,
         json: state.json,
         dry_run: state.dry_run,
@@ -291,6 +454,9 @@ Move or rename files and directories.
   -i, --interactive           prompt before overwriting
   -n, --no-clobber            do not overwrite an existing file
   -u, --update                move only when SOURCE is newer than DEST
+  -b, --backup[=CONTROL]      make a backup of each existing destination file
+  -S, --suffix=SUFFIX         override the usual backup suffix
+      --preserve[=ATTR_LIST]  preserve attributes on cross-filesystem copies
   -v, --verbose               explain what is being done
       --json                  emit machine-readable JSON events
       --dry-run               show what would happen without changing anything
@@ -322,13 +488,17 @@ const BASH_COMPLETIONS: &str = r#"_fmv() {
             COMPREPLY=( $(compgen -d -- "$cur") )
             return 0
             ;;
-        -j|--threads|--generate-completions)
+        -j|--threads|-S|--suffix|--generate-completions|--preserve)
+            return 0
+            ;;
+        -b|--backup)
+            COMPREPLY=( $(compgen -W "none off simple never existing nil numbered t" -- "$cur") )
             return 0
             ;;
     esac
 
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-f --force -i --interactive -n --no-clobber -u --update -v --verbose --json --dry-run -t --target-directory -T --no-target-directory -j --threads --generate-completions -h --help -V --version" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-f --force -i --interactive -n --no-clobber -u --update -b --backup -S --suffix --preserve -v --verbose --json --dry-run -t --target-directory -T --no-target-directory -j --threads --generate-completions -h --help -V --version" -- "$cur") )
         return 0
     fi
 
@@ -345,6 +515,9 @@ _arguments \
     '(-n --no-clobber)'{-n,--no-clobber}'[do not overwrite an existing file]' \
     '-u[update only newer files]' \
     '--update[update only newer files]' \
+    '(-b --backup -n --no-clobber)'{-b,--backup}'[back up existing destination files]::control:(none off simple never existing nil numbered t)' \
+    '(-S --suffix)'{-S,--suffix}'[override the usual backup suffix]:suffix:' \
+    '--preserve=[preserve attributes on cross-filesystem copies]:attributes:' \
     '-v[explain what is being done]' \
     '--verbose[explain what is being done]' \
     '--json[emit machine-readable JSON events]' \
@@ -364,6 +537,9 @@ const FISH_COMPLETIONS: &str = r#"complete -c fmv -s f -l force -d 'Do not promp
 complete -c fmv -s i -l interactive -d 'Prompt before overwriting'
 complete -c fmv -s n -l no-clobber -d 'Do not overwrite an existing file'
 complete -c fmv -s u -l update -d 'Move only when SOURCE is newer than DEST'
+complete -c fmv -s b -l backup -x -a 'none off simple never existing nil numbered t' -d 'Make a backup of each existing destination file'
+complete -c fmv -s S -l suffix -r -d 'Override the usual backup suffix'
+complete -c fmv -l preserve -x -d 'Preserve attributes on cross-filesystem copies'
 complete -c fmv -s v -l verbose -d 'Explain what is being done'
 complete -c fmv -l json -d 'Emit machine-readable JSON events'
 complete -c fmv -l dry-run -d 'Show what would happen without changing anything'
@@ -540,5 +716,116 @@ mod tests {
             panic!("expected run invocation");
         };
         assert!(options.update);
+    }
+
+    #[test]
+    fn parses_backup_controls_and_suffix() {
+        let Invocation::Run(options) = parse_args(&["-b", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.backup,
+            Some(BackupOptions {
+                control: BackupControl::Existing,
+                suffix: OsString::from("~"),
+            })
+        );
+
+        let Invocation::Run(options) = parse_args(&["--backup=numbered", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.backup.as_ref().unwrap().control,
+            BackupControl::Numbered
+        );
+
+        let Invocation::Run(options) = parse_args(&["--backup", "-S", ".bak", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.backup.as_ref().unwrap().suffix,
+            OsString::from(".bak")
+        );
+
+        let Invocation::Run(options) = parse_args(&["-bS.old", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.backup.as_ref().unwrap().suffix,
+            OsString::from(".old")
+        );
+
+        let Invocation::Run(options) = parse_args(&["-b", "-S", "", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(options.backup.as_ref().unwrap().suffix, OsString::from("~"));
+
+        let Invocation::Run(options) = parse_args(&["--backup=simple", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.backup.as_ref().unwrap().control,
+            BackupControl::Simple
+        );
+
+        let Invocation::Run(options) = parse_args(&["--backup=none", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert!(options.backup.is_none());
+
+        assert!(parse_args(&["--backup=bogus", "a", "b"]).is_err());
+        assert!(parse_args(&["-b", "-n", "a", "b"]).is_err());
+        assert!(parse_args(&["-nb", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn parses_preserve_attributes() {
+        let Invocation::Run(options) = parse_args(&["a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(options.preserve, Preserve::all());
+
+        let Invocation::Run(options) = parse_args(&["--preserve", "a", "b"]).unwrap() else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(options.preserve, Preserve::all());
+
+        let Invocation::Run(options) =
+            parse_args(&["--preserve=mode,ownership,links", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert!(options.preserve.mode);
+        assert!(options.preserve.ownership);
+        assert!(options.preserve.links);
+        assert!(!options.preserve.timestamps);
+        assert!(!options.preserve.xattrs);
+
+        let Invocation::Run(options) = parse_args(&["--preserve=timestamps", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert_eq!(
+            options.preserve,
+            Preserve {
+                mode: false,
+                ownership: false,
+                timestamps: true,
+                links: false,
+                xattrs: false,
+                context: false,
+            }
+        );
+
+        let Invocation::Run(options) = parse_args(&["--preserve=context", "a", "b"]).unwrap()
+        else {
+            panic!("expected run invocation");
+        };
+        assert!(options.preserve.context);
+        assert!(!options.preserve.xattrs);
+
+        assert!(parse_args(&["--preserve=bogus", "a", "b"]).is_err());
+        assert!(parse_args(&["--preserve=", "a", "b"]).is_err());
     }
 }

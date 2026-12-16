@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use crate::cli::{Options, Overwrite};
+use crate::cli::{BackupControl, BackupOptions, Options, Overwrite};
 use crate::copy::{self, CopyOutcome};
 use crate::fsops::{self, RenameOutcome};
 
@@ -48,6 +50,7 @@ struct Plan {
     hardlinks: HashMap<(u64, u64), PathBuf>,
     failed_tops: HashSet<usize>,
     errors: Vec<String>,
+    preserve_mode: bool,
 }
 
 #[derive(Default)]
@@ -138,6 +141,17 @@ fn execute(options: &Options) -> (Vec<String>, Stats) {
                 {
                     stats.declined += 1;
                     report_skipped(options, item, &mut stats, false, "declined");
+                    continue;
+                }
+
+                if let Some(backup) = &options.backup
+                    && let Err(error) = create_backup(&item.destination, backup)
+                {
+                    errors.push(format!(
+                        "cannot back up '{}': {}",
+                        item.destination.display(),
+                        error
+                    ));
                     continue;
                 }
 
@@ -299,6 +313,107 @@ fn is_same_file(item: &MoveItem) -> bool {
 
 fn destination_exists(item: &MoveItem) -> bool {
     fs::symlink_metadata(&item.destination).is_ok()
+}
+
+fn backup_parent(destination: &Path) -> &Path {
+    match destination.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn numbered_backup_name(base: &[u8], number: u64) -> Vec<u8> {
+    let mut name = base.to_vec();
+    name.extend_from_slice(format!(".~{number}~").as_bytes());
+    name
+}
+
+fn highest_numbered_backup(parent: &Path, base: &[u8]) -> io::Result<u64> {
+    let mut highest = 0;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_bytes();
+        if !bytes.starts_with(base) || bytes.len() <= base.len() + 3 {
+            continue;
+        }
+        let rest = &bytes[base.len()..];
+        if !rest.starts_with(b".~") || !rest.ends_with(b"~") {
+            continue;
+        }
+        let digits = &rest[2..rest.len() - 1];
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(digits)
+            && let Ok(number) = text.parse::<u64>()
+        {
+            highest = highest.max(number);
+        }
+    }
+    Ok(highest)
+}
+
+fn simple_backup_path(destination: &Path, backup: &BackupOptions) -> io::Result<PathBuf> {
+    let Some(file_name) = destination.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination has no file name",
+        ));
+    };
+    let mut name = file_name.as_bytes().to_vec();
+    name.extend_from_slice(backup.suffix.as_bytes());
+    let path = backup_parent(destination).join(OsString::from_vec(name));
+    if path == destination {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup suffix produces the same file name",
+        ));
+    }
+    Ok(path)
+}
+
+fn numbered_backup_path(destination: &Path) -> io::Result<PathBuf> {
+    let Some(file_name) = destination.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination has no file name",
+        ));
+    };
+    let base = file_name.as_bytes();
+    let parent = backup_parent(destination);
+    let next = highest_numbered_backup(parent, base)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("too many numbered backups"))?;
+    Ok(parent.join(OsString::from_vec(numbered_backup_name(base, next))))
+}
+
+fn create_backup(destination: &Path, backup: &BackupOptions) -> io::Result<()> {
+    let numbered = match backup.control {
+        BackupControl::Simple => false,
+        BackupControl::Numbered => true,
+        BackupControl::Existing => {
+            let file_name = destination.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
+            })?;
+            highest_numbered_backup(backup_parent(destination), file_name.as_bytes())? > 0
+        }
+        BackupControl::None => return Ok(()),
+    };
+
+    if !numbered {
+        let path = simple_backup_path(destination, backup)?;
+        fsops::rename_entry(destination, &path, false)?;
+        return Ok(());
+    }
+
+    for _ in 0..1024 {
+        let path = numbered_backup_path(destination)?;
+        if fsops::try_rename_noreplace(destination, &path)? {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("cannot allocate numbered backup name"))
 }
 
 fn update_says_skip(item: &MoveItem) -> bool {
@@ -587,6 +702,18 @@ fn move_across_filesystems(
                     report_skipped(options, item, stats, false, "declined");
                     continue;
                 }
+                if let Some(backup) = &options.backup
+                    && destination_exists(item)
+                    && let Err(error) = create_backup(&item.destination, backup)
+                {
+                    failed[top] = true;
+                    errors.push(format!(
+                        "cannot back up '{}': {}",
+                        item.destination.display(),
+                        error
+                    ));
+                    continue;
+                }
 
                 match validate_item(item, options, false) {
                     Ok(true) => ready[top] = true,
@@ -605,6 +732,7 @@ fn move_across_filesystems(
         }
     }
 
+    plan.preserve_mode = options.preserve.mode;
     for (top, &index) in cross_items.iter().enumerate() {
         if !ready[top] {
             continue;
@@ -626,9 +754,11 @@ fn move_across_filesystems(
     let mut regular = Vec::new();
     let mut hardlinks = Vec::new();
     for job in plan.files {
-        // Under --no-clobber the first destination may be a pre-existing file,
-        // so linking siblings to it could bind them to the wrong content.
-        if job.hardlink_to.is_some() && options.overwrite == Overwrite::Force && !options.update {
+        if job.hardlink_to.is_some()
+            && options.preserve.links
+            && options.overwrite == Overwrite::Force
+            && !options.update
+        {
             hardlinks.push(job);
         } else {
             regular.push(job);
@@ -661,7 +791,8 @@ fn move_across_filesystems(
 
     for job in plan.dirs.iter().rev() {
         if job.created
-            && let Err(error) = fsops::apply_dir_meta(&job.destination, &job.meta)
+            && let Err(error) =
+                fsops::apply_dir_meta(&job.source, &job.destination, &job.meta, options.preserve)
         {
             failed[job.top] = true;
             errors.push(format!(
@@ -729,6 +860,7 @@ fn copy_file_job(
             &job.source,
             &job.destination,
             options.overwrite == Overwrite::NoClobber,
+            options.preserve,
         )
     } else {
         copy::copy_file(
@@ -736,6 +868,7 @@ fn copy_file_job(
             &job.destination,
             options.overwrite == Overwrite::NoClobber,
             chunk_threads,
+            options.preserve,
         )
     };
 
@@ -880,17 +1013,18 @@ impl Plan {
         self.destinations
             .insert(destination.to_path_buf(), DestKind::Dir);
 
-        let created = match fsops::create_dir(destination, &meta) {
-            Ok(created) => created,
-            Err(error) => {
-                self.destinations.remove(destination);
-                return Err(format!(
-                    "cannot create directory '{}': {}",
-                    destination.display(),
-                    error
-                ));
-            }
-        };
+        let created =
+            match fsops::create_dir(destination, self.preserve_mode.then_some(meta.mode())) {
+                Ok(created) => created,
+                Err(error) => {
+                    self.destinations.remove(destination);
+                    return Err(format!(
+                        "cannot create directory '{}': {}",
+                        destination.display(),
+                        error
+                    ));
+                }
+            };
 
         self.dirs.push(DirJob {
             source: source.to_path_buf(),
@@ -1023,6 +1157,8 @@ mod tests {
         Options {
             overwrite: Overwrite::Force,
             update: false,
+            backup: None,
+            preserve: crate::cli::Preserve::all(),
             verbose: false,
             json: false,
             dry_run: false,

@@ -1,4 +1,4 @@
-.TH FMV 1 "2026-12-08" "fmv" "User Commands"
+.TH FMV 1 "2026-12-16" "fmv" "User Commands"
 .SH NAME
 fmv \- fast, multi-threaded file mover for Linux
 .SH SYNOPSIS
@@ -16,8 +16,11 @@ with
 .BR RENAME_NOREPLACE ;
 cross-filesystem operations copy data in parallel and then remove the source.
 .PP
-Mode, owner (when running as root), timestamps, symbolic links, sparse file
-holes, and hard links inside a moved tree are preserved.
+Mode, owner (when running as root), timestamps, extended attributes, POSIX
+ACLs, SELinux labels where permitted, symbolic links, sparse file holes, and
+hard links inside a moved tree are preserved. With
+.BR \-\-backup ,
+an existing destination is renamed aside before being replaced.
 .SH OPTIONS
 .TP
 .BR \-f ", " \-\-force
@@ -32,6 +35,32 @@ Do not overwrite an existing destination.
 .BR \-u ", " \-\-update
 Move only when the source is strictly newer than an existing non-directory
 destination.
+.TP
+.BR \-b ", " \-\-backup [=\fICONTROL\fR]
+Back up each existing destination before replacing it. \fICONTROL\fR is one of
+.BR none / off ,
+.BR simple / never ,
+.BR existing / nil
+(the default), or
+.BR numbered / t .
+Cannot be combined with
+.BR \-n .
+.TP
+.BR \-S ", " \-\-suffix =\fISUFFIX\fR
+Use \fISUFFIX\fR for simple backup names instead of the default `~'.
+.TP
+.B \-\-preserve [=\fIATTR_LIST\fR]
+Preserve only the listed attributes on cross-filesystem copies. Attributes are
+.BR mode ,
+.BR ownership ,
+.BR timestamps ,
+.BR links ,
+.BR xattr ,
+.BR context ,
+and
+.BR all .
+Without a list, all attributes are preserved. Same-filesystem renames always
+keep the original inode.
 .TP
 .BR \-v ", " \-\-verbose
 Print each successful operation.
@@ -96,6 +125,18 @@ Show what would happen before running interactively.
 .TP
 .B fmv \-\-json \-n a b
 Emit machine-readable skip and summary events.
+.TP
+.B fmv \-b \-S .bak notes.txt /mnt/archive/notes.txt
+Keep the previous archive copy as notes.txt.bak.
+.SH ENVIRONMENT
+.TP
+.B VERSION_CONTROL
+Default backup control when
+.B \-\-backup
+is given without an argument.
+.TP
+.B SIMPLE_BACKUP_SUFFIX
+Default suffix for simple backup names.
 .SH NOTES
 A fresh destination is written directly; overwriting an existing destination
 goes through a temporary file in the destination directory followed by an

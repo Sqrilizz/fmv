@@ -3,7 +3,11 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+
+use crate::cli::Preserve;
+use crate::xattr;
 
 pub enum RenameOutcome {
     Renamed,
@@ -106,12 +110,17 @@ pub fn rename_entry(
     Ok(RenameOutcome::Renamed)
 }
 
-pub fn create_dir(path: &Path, meta: &Metadata) -> io::Result<bool> {
+pub fn create_dir(path: &Path, mode: Option<u32>) -> io::Result<bool> {
     let path_c = c_path(path)?;
-    let mode = (meta.mode() & 0o7777) | 0o700;
-    let result = unsafe { libc::mkdir(path_c.as_ptr(), mode as libc::mode_t) };
+    let created_mode = match mode {
+        Some(mode) => (mode & 0o7777) | 0o700,
+        None => 0o777,
+    };
+    let result = unsafe { libc::mkdir(path_c.as_ptr(), created_mode as libc::mode_t) };
     if result == 0 {
-        if unsafe { libc::chmod(path_c.as_ptr(), mode as libc::mode_t) } != 0 {
+        if mode.is_some()
+            && unsafe { libc::chmod(path_c.as_ptr(), created_mode as libc::mode_t) } != 0
+        {
             let error = io::Error::last_os_error();
             let _ = std::fs::remove_dir(path);
             return Err(error);
@@ -147,6 +156,25 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+pub fn current_umask() -> u32 {
+    use std::sync::OnceLock;
+
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        let mask = unsafe { libc::umask(0o022) };
+        unsafe { libc::umask(mask) };
+        mask as u32
+    })
+}
+
+pub fn set_default_fd_mode(file: &File) -> io::Result<()> {
+    let mode = 0o666 & !current_umask();
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn set_owner(path: &CString, meta: &Metadata, symlink: bool) -> io::Result<()> {
     if !is_root() {
         return Ok(());
@@ -163,45 +191,75 @@ fn set_owner(path: &CString, meta: &Metadata, symlink: bool) -> io::Result<()> {
     }
 }
 
-pub fn apply_fd_meta(file: &File, meta: &Metadata) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    let fd = file.as_raw_fd();
-    let mode = meta.mode() & 0o7777;
-    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+pub fn apply_fd_meta(
+    destination: &File,
+    source: &File,
+    meta: &Metadata,
+    preserve: Preserve,
+) -> io::Result<()> {
+    let fd = destination.as_raw_fd();
+    if preserve.ownership && is_root() && unsafe { libc::fchown(fd, meta.uid(), meta.gid()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if is_root() && unsafe { libc::fchown(fd, meta.uid(), meta.gid()) } != 0 {
-        return Err(io::Error::last_os_error());
+    if preserve.mode {
+        let mode = meta.mode() & 0o7777;
+        if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    let times = meta_times(meta);
-    if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-pub fn apply_dir_meta(path: &Path, meta: &Metadata) -> io::Result<()> {
-    let path_c = c_path(path)?;
-    let mode = meta.mode() & 0o7777;
-    if unsafe { libc::chmod(path_c.as_ptr(), mode as libc::mode_t) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    set_owner(&path_c, meta, false)?;
-    let times = meta_times(meta);
-    if unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
+    xattr::copy_fd(source, destination, preserve)?;
+    if preserve.timestamps {
+        let times = meta_times(meta);
+        if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
 
-pub fn apply_symlink_meta(path: &Path, meta: &Metadata) -> io::Result<()> {
-    let path_c = c_path(path)?;
-    set_owner(&path_c, meta, true)?;
-    let times = meta_times(meta);
-    let flags = libc::AT_SYMLINK_NOFOLLOW;
-    if unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), flags) } != 0 {
-        return Err(io::Error::last_os_error());
+pub fn apply_dir_meta(
+    source: &Path,
+    destination: &Path,
+    meta: &Metadata,
+    preserve: Preserve,
+) -> io::Result<()> {
+    let path_c = c_path(destination)?;
+    if preserve.ownership {
+        set_owner(&path_c, meta, false)?;
+    }
+    if preserve.mode {
+        let mode = meta.mode() & 0o7777;
+        if unsafe { libc::chmod(path_c.as_ptr(), mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    xattr::copy_path(source, destination, preserve)?;
+    if preserve.timestamps {
+        let times = meta_times(meta);
+        if unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_symlink_meta(
+    source: &Path,
+    destination: &Path,
+    meta: &Metadata,
+    preserve: Preserve,
+) -> io::Result<()> {
+    let path_c = c_path(destination)?;
+    if preserve.ownership {
+        set_owner(&path_c, meta, true)?;
+    }
+    xattr::copy_symlink(source, destination, preserve)?;
+    if preserve.timestamps {
+        let times = meta_times(meta);
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        if unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -256,8 +314,8 @@ mod tests {
         let dir = temp_dir("mkdir");
         let nested = dir.join("nested");
         let source_meta = fs::metadata(&dir).unwrap();
-        assert!(create_dir(&nested, &source_meta).unwrap());
-        assert!(!create_dir(&nested, &source_meta).unwrap());
+        assert!(create_dir(&nested, Some(source_meta.mode())).unwrap());
+        assert!(!create_dir(&nested, Some(source_meta.mode())).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 }

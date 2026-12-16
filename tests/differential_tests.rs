@@ -553,3 +553,207 @@ fn preserves_modes() {
         None,
     );
 }
+
+#[test]
+fn backup_simple_overwrite() {
+    compare_same_fs(
+        "backup_simple",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+            write_file(root, "b~", b"older backup");
+        },
+        &["-b", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_numbered_overwrite() {
+    compare_same_fs(
+        "backup_numbered",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+            write_file(root, "b.~1~", b"first");
+            write_file(root, "b.~3~", b"third");
+        },
+        &["--backup=numbered", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_existing_mode_uses_numbered_when_present() {
+    compare_same_fs(
+        "backup_existing_numbered",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+            write_file(root, "b~", b"simple");
+            write_file(root, "b.~2~", b"numbered");
+        },
+        &["-b", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_custom_suffix() {
+    compare_same_fs(
+        "backup_suffix",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+        },
+        &["-b", "-S", ".bak", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_interactive_decline() {
+    compare_same_fs(
+        "backup_interactive_decline",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+        },
+        &["-bi", "a", "b"],
+        Some(b"n\n"),
+    );
+}
+
+#[test]
+fn backup_update_skip() {
+    compare_same_fs(
+        "backup_update_skip",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+            set_mtime(&root.join("a"), 1_600_000_000);
+            set_mtime(&root.join("b"), 1_700_000_000);
+        },
+        &["-bu", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_into_directory() {
+    compare_same_fs(
+        "backup_into_dir",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "dest/a", b"destination");
+        },
+        &["-b", "a", "dest"],
+        None,
+    );
+}
+
+#[test]
+fn backup_symlink_destination() {
+    compare_same_fs(
+        "backup_symlink",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "victim", b"victim");
+            symlink("victim", root.join("b")).unwrap();
+        },
+        &["-b", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn backup_directory_onto_empty_directory() {
+    compare_same_fs(
+        "backup_dir_replace",
+        |root| {
+            write_file(root, "src/file", b"payload");
+            fs::create_dir(root.join("dest")).unwrap();
+        },
+        &["-b", "-T", "src", "dest"],
+        None,
+    );
+}
+
+#[test]
+fn cross_device_backup() {
+    compare_cross_device(
+        "cross_backup",
+        |root| write_file(root, "a", b"source"),
+        |source, destination| {
+            let target = destination.join("b");
+            fs::write(&target, b"destination").unwrap();
+            vec!["-b".to_string(), arg(&source.join("a")), arg(&target)]
+        },
+        None,
+    );
+}
+
+#[test]
+fn cross_device_numbered_backup() {
+    compare_cross_device(
+        "cross_backup_numbered",
+        |root| write_file(root, "a", b"source"),
+        |source, destination| {
+            let target = destination.join("b");
+            fs::write(&target, b"destination").unwrap();
+            fs::write(destination.join("b.~1~"), b"first").unwrap();
+            vec![
+                "--backup=numbered".to_string(),
+                arg(&source.join("a")),
+                arg(&target),
+            ]
+        },
+        None,
+    );
+}
+
+#[test]
+fn backup_interactive_accept() {
+    compare_same_fs(
+        "backup_interactive_accept",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+        },
+        &["-bi", "a", "b"],
+        Some(b"y\n"),
+    );
+}
+
+#[test]
+fn backup_hardlink_destination() {
+    compare_same_fs(
+        "backup_hardlink_dest",
+        |root| {
+            write_file(root, "a", b"source");
+            write_file(root, "b", b"destination");
+            fs::hard_link(root.join("b"), root.join("c")).unwrap();
+        },
+        &["-b", "a", "b"],
+        None,
+    );
+}
+
+#[test]
+fn cross_device_backup_directory_onto_empty() {
+    compare_cross_device(
+        "cross_backup_dir",
+        |root| write_file(root, "src/file", b"payload"),
+        |source, destination| {
+            let target = destination.join("dest");
+            fs::create_dir(&target).unwrap();
+            vec![
+                "-b".to_string(),
+                "-T".to_string(),
+                arg(&source.join("src")),
+                arg(&target),
+            ]
+        },
+        None,
+    );
+}

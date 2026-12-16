@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use crate::cli::Preserve;
 use crate::fsops::{self, RenameOutcome};
 
 const CHUNK_MIN_SIZE: u64 = 64 * 1024 * 1024;
@@ -318,9 +319,10 @@ fn copy_into(
     destination_file: &File,
     meta: &Metadata,
     chunk_threads: usize,
+    preserve: Preserve,
 ) -> io::Result<()> {
     copy_contents(source_file, destination_file, meta, chunk_threads)
-        .and_then(|()| fsops::apply_fd_meta(destination_file, meta))
+        .and_then(|()| fsops::apply_fd_meta(destination_file, source_file, meta, preserve))
 }
 
 pub fn copy_file(
@@ -328,6 +330,7 @@ pub fn copy_file(
     destination: &Path,
     no_clobber: bool,
     chunk_threads: usize,
+    preserve: Preserve,
 ) -> io::Result<CopyOutcome> {
     let source_file = File::open(source)?;
     let meta = source_file.metadata()?;
@@ -338,15 +341,22 @@ pub fn copy_file(
         ));
     }
 
+    let create_mode = if preserve.mode { 0o600 } else { 0o666 };
     let new_file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(create_mode)
         .open(destination);
 
     match new_file {
         Ok(destination_file) => {
-            if let Err(error) = copy_into(&source_file, &destination_file, &meta, chunk_threads) {
+            if let Err(error) = copy_into(
+                &source_file,
+                &destination_file,
+                &meta,
+                chunk_threads,
+                preserve,
+            ) {
                 drop(destination_file);
                 let _ = fs::remove_file(destination);
                 return Err(error);
@@ -375,7 +385,20 @@ pub fn copy_file(
         }
     };
 
-    if let Err(error) = copy_into(&source_file, &destination_file, &meta, chunk_threads) {
+    if let Err(error) = copy_into(
+        &source_file,
+        &destination_file,
+        &meta,
+        chunk_threads,
+        preserve,
+    ) {
+        drop(destination_file);
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    if !preserve.mode
+        && let Err(error) = fsops::set_default_fd_mode(&destination_file)
+    {
         drop(destination_file);
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -389,6 +412,7 @@ pub fn copy_symlink(
     source: &Path,
     destination: &Path,
     no_clobber: bool,
+    preserve: Preserve,
 ) -> io::Result<CopyOutcome> {
     if no_clobber && fs::symlink_metadata(destination).is_ok() {
         return Ok(CopyOutcome::Skipped);
@@ -406,7 +430,7 @@ pub fn copy_symlink(
         }
     };
 
-    if let Err(error) = fsops::apply_symlink_meta(&temp, &meta) {
+    if let Err(error) = fsops::apply_symlink_meta(source, &temp, &meta, preserve) {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
@@ -459,7 +483,7 @@ mod tests {
         let meta = fs::metadata(&source).unwrap();
 
         assert!(matches!(
-            copy_file(&source, &destination, false, 1).unwrap(),
+            copy_file(&source, &destination, false, 1, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read(&destination).unwrap(), data);
@@ -477,7 +501,7 @@ mod tests {
         let data = populate(&source, CHUNK_MIN_SIZE as usize + 3 * 1024 * 1024);
 
         assert!(matches!(
-            copy_file(&source, &destination, false, 8).unwrap(),
+            copy_file(&source, &destination, false, 8, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read(&destination).unwrap(), data);
@@ -493,7 +517,7 @@ mod tests {
         fs::write(&destination, b"destination").unwrap();
 
         assert!(matches!(
-            copy_file(&source, &destination, true, 1).unwrap(),
+            copy_file(&source, &destination, true, 1, Preserve::all()).unwrap(),
             CopyOutcome::Skipped
         ));
         assert_eq!(fs::read(&destination).unwrap(), b"destination");
@@ -510,7 +534,7 @@ mod tests {
         symlink("target", &link).unwrap();
 
         assert!(matches!(
-            copy_symlink(&link, &copied, false).unwrap(),
+            copy_symlink(&link, &copied, false, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read_link(&copied).unwrap(), PathBuf::from("target"));
@@ -528,7 +552,7 @@ mod tests {
         symlink("victim.bin", &destination).unwrap();
 
         assert!(matches!(
-            copy_file(&source, &destination, false, 1).unwrap(),
+            copy_file(&source, &destination, false, 1, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         assert!(!fs::symlink_metadata(&destination).unwrap().is_symlink());
@@ -548,7 +572,7 @@ mod tests {
         fs::hard_link(&other, &destination).unwrap();
 
         assert!(matches!(
-            copy_file(&source, &destination, false, 1).unwrap(),
+            copy_file(&source, &destination, false, 1, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         assert_eq!(fs::read(&destination).unwrap(), b"source");
@@ -571,7 +595,7 @@ mod tests {
         symlink("victim.bin", &destination).unwrap();
 
         assert!(matches!(
-            copy_file(&source, &destination, true, 1).unwrap(),
+            copy_file(&source, &destination, true, 1, Preserve::all()).unwrap(),
             CopyOutcome::Skipped
         ));
         assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
@@ -588,7 +612,7 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         fs::write(destination.join("keep"), b"x").unwrap();
 
-        assert!(copy_file(&source, &destination, false, 1).is_err());
+        assert!(copy_file(&source, &destination, false, 1, Preserve::all()).is_err());
         assert!(destination.is_dir());
         assert_eq!(fs::read(destination.join("keep")).unwrap(), b"x");
         let leftovers: Vec<_> = fs::read_dir(&dir)
@@ -626,7 +650,7 @@ mod tests {
         }
 
         assert!(matches!(
-            copy_file(&source, &destination, false, 4).unwrap(),
+            copy_file(&source, &destination, false, 4, Preserve::all()).unwrap(),
             CopyOutcome::Copied
         ));
         let meta = fs::metadata(&destination).unwrap();
@@ -649,8 +673,97 @@ mod tests {
         let dir = temp_dir("failure");
         let source = dir.join("missing.bin");
         let destination = dir.join("destination.bin");
-        assert!(copy_file(&source, &destination, false, 1).is_err());
+        assert!(copy_file(&source, &destination, false, 1, Preserve::all()).is_err());
         assert!(!destination.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = CString::new(name).unwrap();
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = CString::new(name).unwrap();
+        let length =
+            unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+        if length < 0 {
+            return None;
+        }
+        let mut value = vec![0u8; length as usize];
+        if length > 0 {
+            let got = unsafe {
+                libc::getxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            assert_eq!(got, length);
+        }
+        Some(value)
+    }
+
+    #[test]
+    fn preserves_extended_attributes() {
+        let dir = temp_dir("xattr");
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        populate(&source, 128);
+        set_xattr(&source, "user.fmv_test", b"value");
+        set_xattr(&source, "user.fmv_second", b"other");
+
+        assert!(matches!(
+            copy_file(&source, &destination, false, 1, Preserve::all()).unwrap(),
+            CopyOutcome::Copied
+        ));
+        assert_eq!(
+            get_xattr(&destination, "user.fmv_test"),
+            Some(b"value".to_vec())
+        );
+        assert_eq!(
+            get_xattr(&destination, "user.fmv_second"),
+            Some(b"other".to_vec())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skips_extended_attributes_when_not_preserved() {
+        let dir = temp_dir("no_xattr");
+        let source = dir.join("source.bin");
+        let destination = dir.join("destination.bin");
+        populate(&source, 128);
+        set_xattr(&source, "user.fmv_test", b"value");
+        let preserve = Preserve {
+            xattrs: false,
+            context: false,
+            ..Preserve::all()
+        };
+
+        assert!(matches!(
+            copy_file(&source, &destination, false, 1, preserve).unwrap(),
+            CopyOutcome::Copied
+        ));
+        assert_eq!(get_xattr(&destination, "user.fmv_test"), None);
         fs::remove_dir_all(dir).unwrap();
     }
 }

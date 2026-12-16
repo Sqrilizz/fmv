@@ -26,13 +26,16 @@ tree moves, with parity on same-filesystem renames.
   threads, which keeps the NVMe queue busy.
 - The copy buffer is sized to the remaining bytes instead of allocating 1 MiB
   for every 4 KiB file.
-- Mode, owner (when running as root), and timestamps are preserved. Symlinks
-  are recreated as symlinks. Directories are created with their source mode and
-  receive attributes after their contents are copied.
+- Mode, owner (when running as root), timestamps, extended attributes, POSIX
+  ACLs, and SELinux labels (where the kernel permits setting them) are
+  preserved. Symlinks are recreated as symlinks. Directories are created with
+  their source mode and receive attributes after their contents are copied.
 - Hard links inside a moved tree are recreated with `link(2)` after the first
   file is copied, instead of duplicating the data. Under `-n`, `-i`, or `-u`,
   hard-linked siblings are copied independently because the first destination
   may already exist or be skipped.
+- `--backup` moves an existing destination aside before replacing it, using
+  simple (`file~`), numbered (`file.~1~`), or GNU-compatible `existing` names.
 - Sparse files keep their holes: the `pread`/`pwrite` fallback walks `SEEK_DATA`
   and `SEEK_HOLE` instead of materializing zero blocks.
 
@@ -59,7 +62,13 @@ tar -xzf fmv-v0.3.0-x86_64-linux-musl.tar.gz
 install -m 755 fmv-v0.3.0-x86_64-linux-musl/fmv ~/.local/bin/
 ```
 
-Arch Linux packaging lives in [`packaging/aur`](packaging/aur).
+Arch Linux:
+
+```bash
+paru -S fmv-rs
+```
+
+The packaging source lives in [`packaging/aur`](packaging/aur).
 
 Shell completions:
 
@@ -84,6 +93,9 @@ fmv [OPTION]... -t DIRECTORY SOURCE...
 -i, --interactive           prompt before overwriting
 -n, --no-clobber            do not overwrite an existing file
 -u, --update                move only when SOURCE is newer than DEST
+-b, --backup[=CONTROL]      back up each destination that would be overwritten
+-S, --suffix=SUFFIX         override the usual backup suffix
+    --preserve[=ATTR_LIST]  preserve attributes on cross-filesystem copies
 -v, --verbose               explain what is being done
     --json                  emit machine-readable JSON events
     --dry-run               show what would happen without changing anything
@@ -103,7 +115,32 @@ fmv build/*.o /tmp/objects/
 fmv -j8 photo-*.jpg /mnt/archive/
 fmv -nv old/ /backup/
 fmv -t /tmp/objects build/*.o
+fmv -b config.toml /etc/config.toml
 ```
+
+### Backups
+
+`-b` keeps the previous destination instead of discarding it. `-S` overrides
+the suffix (default `~`), and `--backup=CONTROL` selects the naming scheme:
+
+- `simple` / `never` — always append the suffix (`file~`).
+- `numbered` / `t` — append the next free `.~N~` number (`file.~1~`).
+- `existing` / `nil` — numbered if a numbered backup already exists, otherwise
+  simple (the default).
+- `none` / `off` — do not make backups.
+
+`VERSION_CONTROL` supplies the control when `--backup` has no argument, and
+`SIMPLE_BACKUP_SUFFIX` supplies the default suffix, matching GNU `mv`. As with
+GNU `mv`, `--backup` cannot be combined with `-n`.
+
+### Preserving attributes
+
+Cross-filesystem copies preserve mode, ownership (when running as root),
+timestamps, hard links, extended attributes, POSIX ACLs, and SELinux labels by
+default. `--preserve=ATTR_LIST` narrows that list; valid attributes are `mode`,
+`ownership`, `timestamps`, `links`, `xattr`, `context`, and `all`. Same-filesystem
+renames always keep the original inode and its metadata. `--preserve` is an
+`fmv` extension; GNU `mv` has no equivalent switch.
 
 ### JSON events and dry runs
 
@@ -194,8 +231,9 @@ before blaming the mover; when `Critical Warning` is `0x02`, both `mv` and
 ## Compatibility
 
 Implemented: move/rename of files, directories, and symlinks; multiple sources;
-`-t`, `-T`, `-i`, `-n`, `-u`, `-v`, `-j`; `--json`, `--dry-run`; cross-device
-recursion; mode and timestamp preservation; hard links inside a moved tree.
+`-t`, `-T`, `-i`, `-n`, `-u`, `-v`, `-j`; `-b`/`--backup`, `-S`/`--suffix`;
+`--preserve`, `--json`, `--dry-run`; cross-device recursion; mode, timestamp,
+extended attribute, and ACL preservation; hard links inside a moved tree.
 Duplicate source names that target the same destination are applied in
 command-line order, so the last source wins as with `mv`.
 
@@ -204,11 +242,12 @@ mtime is not enough to overwrite. Directories keep their normal `mv` semantics.
 `-i` reads answers from stdin and a declined overwrite exits with status 1,
 matching GNU `mv`.
 
-Not implemented yet: `-b`/`--backup`, `--preserve`, extended attributes, ACLs,
-and SELinux contexts. Copies to a new destination are written
-directly (like `mv`), so an interrupted copy can leave a partial file;
-overwrites of an existing destination go through a temporary file and an atomic
-rename, so an interrupted overwrite leaves the old destination untouched.
+Not implemented yet: `--exchange`, `--debug`, `--no-copy`,
+`--strip-trailing-slashes`, `-Z`/`--context`, and `--update=UPDATE` modes other
+than the default older check. Copies to a new destination are written directly
+(like `mv`), so an interrupted copy can leave a partial file; overwrites of an
+existing destination go through a temporary file and an atomic rename, so an
+interrupted overwrite leaves the old destination untouched.
 
 Exit status is 0 when every operand was moved and 1 otherwise.
 

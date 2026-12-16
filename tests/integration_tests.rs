@@ -780,6 +780,42 @@ fn preserves_hardlinks_inside_tree_across_devices() {
 }
 
 #[test]
+fn preserve_option_can_disable_hardlink_preservation() {
+    let dir = TestDir::new("cross_preserve_links");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+
+    let target = target_root.join(format!("nolinks_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&target);
+    let tree = dir.dir("tree");
+    let first = dir.file("tree/a.bin", b"payload");
+    fs::hard_link(&first, tree.join("b.bin")).unwrap();
+
+    let output = run(
+        &[
+            "--preserve=mode,timestamps",
+            tree.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let first_meta = fs::metadata(target.join("a.bin")).unwrap();
+    let second_meta = fs::metadata(target.join("b.bin")).unwrap();
+    assert_ne!(first_meta.ino(), second_meta.ino());
+    assert_eq!(first_meta.nlink(), 1);
+    assert_eq!(second_meta.nlink(), 1);
+    assert_eq!(fs::read(target.join("a.bin")).unwrap(), b"payload");
+    assert_eq!(fs::read(target.join("b.bin")).unwrap(), b"payload");
+    assert!(!tree.exists());
+
+    fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
 fn refuses_to_merge_non_empty_directories_across_devices() {
     let dir = TestDir::new("cross_merge");
     let target_root = cross_device_target();
@@ -806,4 +842,215 @@ fn refuses_to_merge_non_empty_directories_across_devices() {
     assert!(target.join("existing").exists());
     assert!(dir.path.join("tree/new").exists());
     fs::remove_dir_all(target).unwrap();
+}
+
+fn set_xattr(path: &Path, name: &str, value: &[u8]) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name = CString::new(name).unwrap();
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name = CString::new(name).unwrap();
+    let length = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if length < 0 {
+        return None;
+    }
+    let mut value = vec![0u8; length as usize];
+    if length > 0 {
+        let got = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        assert_eq!(got, length);
+    }
+    Some(value)
+}
+
+fn acl_blob() -> Vec<u8> {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 65534),
+        (0x04, 4, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 4, u32::MAX),
+    ] {
+        blob.extend_from_slice(&tag.to_le_bytes());
+        blob.extend_from_slice(&perm.to_le_bytes());
+        blob.extend_from_slice(&id.to_le_bytes());
+    }
+    blob
+}
+
+#[test]
+fn preserves_xattrs_and_acls_across_devices() {
+    let dir = TestDir::new("cross_xattr");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let id = std::process::id();
+    let target = target_root.join(format!("xattr_{id}"));
+    let _ = fs::remove_dir_all(&target);
+
+    let source_tree = dir.dir("tree");
+    let source_file = dir.file("tree/file.bin", b"payload");
+    let acl = acl_blob();
+    set_xattr(&source_file, "user.fmv_test", b"hello");
+    set_xattr(&source_file, "system.posix_acl_access", &acl);
+    set_xattr(&source_tree, "user.fmv_dir", b"directory");
+
+    let output = run(
+        &[source_tree.to_str().unwrap(), target.to_str().unwrap()],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        get_xattr(&target.join("file.bin"), "user.fmv_test"),
+        Some(b"hello".to_vec())
+    );
+    assert_eq!(
+        get_xattr(&target.join("file.bin"), "system.posix_acl_access"),
+        Some(acl)
+    );
+    assert_eq!(
+        get_xattr(&target, "user.fmv_dir"),
+        Some(b"directory".to_vec())
+    );
+    assert_eq!(
+        fs::metadata(target.join("file.bin")).unwrap().mode() & 0o7777,
+        0o644
+    );
+    fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
+fn backup_honors_environment_and_dry_run_leaves_tree_alone() {
+    let dir = TestDir::new("backup_env");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fmv"))
+        .args(["--dry-run", "-b", "a.txt", "b.txt"])
+        .current_dir(&dir.path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!dir.path.join("b.txt~").exists());
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fmv"))
+        .args(["-b", "a.txt", "b.txt"])
+        .env("VERSION_CONTROL", "numbered")
+        .current_dir(&dir.path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"source");
+    assert_eq!(
+        fs::read(dir.path.join("b.txt.~1~")).unwrap(),
+        b"destination"
+    );
+
+    dir.file("c.txt", b"new");
+    dir.file("b.txt", b"older");
+    let output = Command::new(env!("CARGO_BIN_EXE_fmv"))
+        .args(["--backup=simple", "c.txt", "b.txt"])
+        .env("SIMPLE_BACKUP_SUFFIX", ".old")
+        .current_dir(&dir.path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(dir.path.join("b.txt.old")).unwrap(), b"older");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"new");
+}
+
+#[test]
+fn backup_rejects_no_clobber_combination() {
+    let dir = TestDir::new("backup_noclobber");
+    dir.file("a.txt", b"source");
+    dir.file("b.txt", b"destination");
+
+    let output = run(&["-b", "-n", "a.txt", "b.txt"], &dir.path);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot combine"), "{stderr}");
+    assert_eq!(fs::read(dir.path.join("a.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(dir.path.join("b.txt")).unwrap(), b"destination");
+}
+
+#[test]
+fn preserve_option_can_select_attributes() {
+    let dir = TestDir::new("cross_preserve");
+    let target_root = cross_device_target();
+    fs::create_dir_all(&target_root).unwrap();
+    if !cross_device_available(&dir.path, &target_root) {
+        return;
+    }
+    let id = std::process::id();
+    let target = target_root.join(format!("preserve_{id}"));
+    let _ = fs::remove_file(&target);
+
+    let source = dir.file("source.bin", b"payload");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    set_mtime(&source, 1_600_000_000);
+    set_xattr(&source, "user.fmv_test", b"hello");
+
+    let output = run(
+        &[
+            "--preserve=timestamps",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!(meta.mtime(), 1_600_000_000);
+    assert_ne!(meta.permissions().mode() & 0o7777, 0o640);
+    assert_eq!(get_xattr(&target, "user.fmv_test"), None);
+    fs::remove_file(&target).unwrap();
+
+    let source = dir.file("source2.bin", b"payload");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    set_mtime(&source, 1_600_000_000);
+    set_xattr(&source, "user.fmv_test", b"hello");
+    let output = run(
+        &[
+            "--preserve=mode,xattr",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+        &dir.path,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let meta = fs::metadata(&target).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+    assert_ne!(meta.mtime(), 1_600_000_000);
+    assert_eq!(get_xattr(&target, "user.fmv_test"), Some(b"hello".to_vec()));
+    fs::remove_file(&target).unwrap();
 }
