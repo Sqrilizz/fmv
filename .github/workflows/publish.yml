@@ -19,7 +19,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             suffix: "-musl"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -43,7 +43,7 @@ jobs:
           sha256sum "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}.tar.gz" \
             > "fmv-${GITHUB_REF_NAME}-x86_64-linux${{ matrix.suffix }}.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: "fmv-${{ github.ref_name }}-x86_64-linux*"
@@ -52,7 +52,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
           path: dist
