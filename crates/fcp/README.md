@@ -21,6 +21,12 @@ From source:
 cargo install --path crates/fcp
 ```
 
+Arch Linux:
+
+```bash
+paru -S fcp-rs
+```
+
 ## Usage
 
 ```
