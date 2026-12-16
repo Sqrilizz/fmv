@@ -9,16 +9,16 @@ tree moves, with parity on same-filesystem renames.
 
 ## Workspace
 
-This repository is a Cargo workspace with a shared engine:
+This repository is a Cargo workspace:
 
 - `fmv-rs` (`fmv`) — this fast multi-threaded mover.
-- [`fcp-rs` (`fcp`)](crates/fcp/README.md) — fast multi-threaded recursive
-  copier with the same JSON, backup, and attribute-preservation behavior.
 - [`fmv-core`](crates/fmv-core/README.md) — shared copy, metadata, backup, and
-  worker-pool engine.
+  worker-pool engine used by `fmv` and the sibling
+  [`fcp`](https://github.com/Sqrilizz/fcp) project.
 
-Install `fcp` with `cargo install fcp-rs`, or build both locally with
-`cargo build --workspace --release`.
+The fast multi-threaded copier lives in its own repository:
+[`Sqrilizz/fcp`](https://github.com/Sqrilizz/fcp). Install it with
+`cargo install fcp-rs`.
 
 ## How it works
 

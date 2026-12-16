@@ -41,19 +41,11 @@ jobs:
           DST=target/fmv-cross-test/stress \
           ./scripts/stress.sh
 
-      - name: Run the cross-device copy stress loop
-        run: |
-          FCP=target/debug/fcp \
-          FILES=300 CYCLES=2 \
-          SRC=/tmp/fcp-stress/src \
-          DST=target/fmv-cross-test/fcp-stress \
-          ./scripts/stress-copy.sh
-
       - name: Unmount the cross-device target
         if: always()
         run: sudo umount target/fmv-cross-test
 
-      - name: Build release binaries
+      - name: Build release binary
         run: cargo build --workspace --release
 
   sanitizers:
@@ -85,7 +77,6 @@ jobs:
           ln "$src/tree/a" "$src/tree/b"
           ln -s a "$src/tree/link"
           printf nested > "$src/tree/sub/c"
-          target/x86_64-unknown-linux-gnu/debug/fcp --json -r "$src/tree" target/asan-dst/fcp-tree
           target/x86_64-unknown-linux-gnu/debug/fmv --json "$src/tree" target/asan-dst/tree
           rm -rf "$src"
 

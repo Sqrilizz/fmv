@@ -3,15 +3,6 @@
 version = 4
 
 [[package]]
-name = "fcp-rs"
-version = "0.1.0"
-dependencies = [
- "fmv-core",
- "libc",
- "serde_json",
-]
-
-[[package]]
 name = "fmv-core"
 version = "0.1.0"
 dependencies = [

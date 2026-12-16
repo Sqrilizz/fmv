@@ -2,7 +2,7 @@
 
 Shared copy, metadata, backup, and worker-pool engine for
 [`fmv`](https://github.com/Sqrilizz/fmv) and
-[`fcp`](https://github.com/Sqrilizz/fmv/tree/main/crates/fcp).
+[`fcp`](https://github.com/Sqrilizz/fcp).
 
 Modules:
 

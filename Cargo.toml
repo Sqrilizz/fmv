@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fmv-core", "crates/fcp"]
+members = ["crates/fmv-core"]
 resolver = "3"
 
 [package]
