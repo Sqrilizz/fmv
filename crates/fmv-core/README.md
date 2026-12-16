@@ -1,8 +1,8 @@
 # fmv-core
 
 Shared copy, metadata, backup, and worker-pool engine for
-[`fmv`](https://github.com/Sqrilizz/fmv) and
-[`fcp`](https://github.com/Sqrilizz/fcp).
+[`fmv`](https://github.com/f-toolbox/fmv) and
+[`fcp`](https://github.com/f-toolbox/fcp).
 
 Modules:
 

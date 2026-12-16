@@ -9,7 +9,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - Moved `fcp` (`fcp-rs`), its benchmark, AUR packaging, and stress script to
-  the separate [Sqrilizz/fcp](https://github.com/Sqrilizz/fcp) repository.
+  the separate [f-toolbox/fcp](https://github.com/f-toolbox/fcp) repository.
   `fmv-core` remains in this workspace and `fcp` depends on the published
   crate.
 

@@ -6,7 +6,7 @@ rust-version = "1.88"
 description = "Shared copy engine for fmv and fcp"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/Sqrilizz/fmv"
+repository = "https://github.com/f-toolbox/fmv"
 keywords = ["copy", "move", "filesystem", "engine"]
 categories = ["command-line-utilities", "filesystem"]
 

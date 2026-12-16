@@ -1,6 +1,6 @@
 # fmv
 
-[![CI](https://github.com/Sqrilizz/fmv/actions/workflows/ci.yml/badge.svg)](https://github.com/Sqrilizz/fmv/actions/workflows/ci.yml)
+[![CI](https://github.com/f-toolbox/fmv/actions/workflows/ci.yml/badge.svg)](https://github.com/f-toolbox/fmv/actions/workflows/ci.yml)
 
 Fast, multi-threaded replacement for `mv` on Linux.
 
@@ -14,10 +14,10 @@ This repository is a Cargo workspace:
 - `fmv-rs` (`fmv`) — this fast multi-threaded mover.
 - [`fmv-core`](crates/fmv-core/README.md) — shared copy, metadata, backup, and
   worker-pool engine used by `fmv` and the sibling
-  [`fcp`](https://github.com/Sqrilizz/fcp) project.
+  [`fcp`](https://github.com/f-toolbox/fcp) project.
 
 The fast multi-threaded copier lives in its own repository:
-[`Sqrilizz/fcp`](https://github.com/Sqrilizz/fcp). Install it with
+[`f-toolbox/fcp`](https://github.com/f-toolbox/fcp). Install it with
 `cargo install fcp-rs`.
 
 ## How it works
@@ -70,7 +70,7 @@ Prebuilt static and dynamically linked x86_64 Linux binaries are attached to
 GitHub Releases:
 
 ```bash
-curl -LO https://github.com/Sqrilizz/fmv/releases/latest/download/fmv-v0.4.1-x86_64-linux-musl.tar.gz
+curl -LO https://github.com/f-toolbox/fmv/releases/latest/download/fmv-v0.4.1-x86_64-linux-musl.tar.gz
 tar -xzf fmv-v0.4.1-x86_64-linux-musl.tar.gz
 install -m 755 fmv-v0.4.1-x86_64-linux-musl/fmv ~/.local/bin/
 ```

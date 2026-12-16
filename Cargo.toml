@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Fast multi-threaded file mover for Linux"
 license = "MIT"
-repository = "https://github.com/Sqrilizz/fmv"
+repository = "https://github.com/f-toolbox/fmv"
 keywords = ["mv", "move", "rename", "copy", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 
